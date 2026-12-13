@@ -3,6 +3,10 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 if (( EUID == 0 )); then root=(); else root=(sudo); fi
 "${root[@]}" test -s /etc/digiguard.env || { echo 'Missing /etc/digiguard.env. Run install.sh for first installation.'; exit 1; }
+if ! command -v ffmpeg >/dev/null; then
+    "${root[@]}" apt-get update
+    "${root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+fi
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 git clone --depth 1 https://github.com/ilioner1/DigiGuard-RS.git "$dir/src"
