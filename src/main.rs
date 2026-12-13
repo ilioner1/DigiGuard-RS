@@ -76,6 +76,8 @@ struct Group {
     muted: Map<i64, i64>,
     welcome: String,
     greet: bool,
+    #[serde(skip)]
+    joins: Map<i64, i64>,
     rules: String,
     link: String,
     channel: String,
@@ -220,6 +222,36 @@ fn panel(api: &impl Api, c: i64, g: &Group) -> Res<()> {
     Ok(())
 }
 fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up: &V) -> Res<()> {
+    let me = &up["my_chat_member"];
+    if me.is_object() {
+        let chat = &me["chat"];
+        if matches!(s(&chat["type"]), "group" | "supergroup")
+            && !present(&me["old_chat_member"])
+            && present(&me["new_chat_member"])
+        {
+            return api.say(
+                id(&chat["id"]),
+                "سلام، دیجی‌گاردم 👋 برای شروع من رو ادمین کن و «راهنما» بفرست.",
+            );
+        }
+        return Ok(());
+    }
+    let event = &up["chat_member"];
+    if event.is_object() {
+        let old = present(&event["old_chat_member"]);
+        let new = present(&event["new_chat_member"]);
+        if old == new || !matches!(s(&event["chat"]["type"]), "group" | "supergroup") {
+            return Ok(());
+        }
+        let user = &event["new_chat_member"]["user"];
+        let mut msg = json!({"chat":event["chat"],"from":event["from"]});
+        if new {
+            msg["new_chat_members"] = json!([user]);
+        } else {
+            msg["left_chat_member"] = user.clone();
+        }
+        return handle(api, bot, name, g, f, &json!({"message":msg}));
+    }
     let cb = &up["callback_query"];
     let click = !cb.is_null();
     let edit = !up["edited_message"].is_null();
@@ -237,7 +269,10 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     } else {
         &m["from"]["id"]
     });
-    if c == 0 || u <= 0 || (!click && (!m["sender_chat"].is_null() || m["from"]["is_bot"] == true))
+    let service = m["new_chat_members"].is_array() || m["left_chat_member"].is_object();
+    if c == 0
+        || (!service
+            && (u <= 0 || (!click && (!m["sender_chat"].is_null() || m["from"]["is_bot"] == true))))
     {
         return Ok(());
     }
@@ -294,17 +329,20 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     }
     let time = now();
     if let Some(left) = m["left_chat_member"]["id"].as_i64() {
+        g.joins.remove(&left);
         g.mods.remove(&left);
         g.vip.remove(&left);
         g.pending.remove(&left);
         return Ok(());
     }
     if let Some(users) = m["new_chat_members"].as_array() {
+        g.joins.retain(|_, t| time - *t < 60);
         for member in users {
             let x = id(&member["id"]);
-            if member["is_bot"] == true {
+            if member["is_bot"] == true || g.joins.contains_key(&x) {
                 continue;
             }
+            g.joins.insert(x, time);
             if g.greet {
                 let w = if g.welcome.is_empty() {
                     "firstname، به groupname خوش آمدی 🌷"
@@ -371,6 +409,19 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     let reply = &m["reply_to_message"];
     let rid = id(&reply["from"]["id"]);
     let rmid = id(&reply["message_id"]);
+    let compact = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mention = format!("@{name}");
+    let query = compact
+        .split_once(' ')
+        .filter(|(a, _)| a.eq_ignore_ascii_case(&mention))
+        .map_or(compact.as_str(), |(_, b)| b);
+    let query = query.trim_end_matches(['؟', '?', '!', '،']).trim_end();
+    if matches!(query, "خوش آمد روشن" | "خوشامدگویی روشن") {
+        cmd = "خوشامد روشن";
+    }
+    if matches!(query, "خوش آمد خاموش" | "خوشامدگویی خاموش") {
+        cmd = "خوشامد خاموش";
+    }
     let controls = [
         "بن",
         "حذف بن",
@@ -436,6 +487,81 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     if edit {
         return Ok(());
     }
+    if query.eq_ignore_ascii_case(&mention)
+        || matches!(
+            query,
+            "دیجی"
+                | "دیجی آنتی"
+                | "دیجی انتی"
+                | "دیجی گارد"
+                | "دیجیگارد"
+                | "ربات"
+                | "بات"
+                | "پینگ"
+        )
+    {
+        return say("جانم 👋 آنلاینم!\nلیست ادمین‌ها • راهنما • پنل");
+    }
+    if matches!(
+        query,
+        "admins"
+            | "adminlist"
+            | "لیست ادمین"
+            | "لیست ادمین ها"
+            | "لیست ادمینها"
+            | "لیست ادمین های گروه"
+            | "لیست ادمینای گروه"
+            | "لیست مدیران"
+            | "لیست مدیران گروه"
+            | "ادمین ها"
+            | "ادمینها"
+            | "مدیران"
+    ) {
+        let Ok(result) = api.call("getChatAdministrators", json!({"chat_id":c})) else {
+            return say("دریافت لیست ادمین‌ها از تلگرام ناموفق بود. دسترسی ربات را بررسی کنید.");
+        };
+        let mut lines = vec!["👑 مدیران تلگرام".to_string()];
+        for role in ["creator", "administrator"] {
+            for row in result.as_array().into_iter().flatten() {
+                if row["status"] != role || row["user"]["is_bot"] == true {
+                    continue;
+                }
+                let label = if role == "creator" {
+                    "مالک"
+                } else {
+                    "ادمین"
+                };
+                if row["is_anonymous"] == true {
+                    lines.push(format!("{label} ناشناس"));
+                    continue;
+                }
+                let user = &row["user"];
+                let full = format!("{} {}", s(&user["first_name"]), s(&user["last_name"]))
+                    .replace(['\r', '\n'], " ");
+                let tag = s(&user["username"]);
+                let suffix = if tag.is_empty() {
+                    String::new()
+                } else {
+                    format!(" • @{tag}")
+                };
+                lines.push(format!("{label} — {}{suffix}", full.trim()));
+            }
+        }
+        if lines.len() == 1 {
+            lines.push("مدیر انسانی پیدا نشد.".into());
+        }
+        if !g.mods.is_empty() {
+            lines.push(format!("مدیران داخلی ربات\n{}", list(g.mods.iter())));
+        }
+        return say(&lines.join("\n"));
+    }
+    if matches!(query, "وضعیت خوشامد" | "خوشامد") {
+        return say(if g.greet {
+            "خوشامد روشن است ✅"
+        } else {
+            "خوشامد خاموش است. مدیر گروه «خوشامد روشن» بفرستد."
+        });
+    }
     match cmd {
         "start" | "help" | "راهنما" => return say(HELP),
         "ping" => return say("آنلاینم ✅"),
@@ -459,7 +585,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 &g.link
             });
         }
-        "roles" | "لیست مدیران" => {
+        "roles" | "لیست مدیران ربات" => {
             return say(&format!("مدیران منصوب مالک گروه\n{}", list(g.mods.iter())));
         }
         "تنظیمات" | "settings" => {
@@ -780,9 +906,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     api.call("deleteWebhook", json!({"drop_pending_updates":false}))?;
     loop {
-        let Ok(batch)=api.call("getUpdates",json!({"timeout":35,"offset":offset,"allowed_updates":["message","edited_message","callback_query","my_chat_member"]}))else{thread::sleep(Duration::from_secs(4));continue};
+        let Ok(batch)=api.call("getUpdates",json!({"timeout":35,"offset":offset,"allowed_updates":["message","edited_message","callback_query","my_chat_member","chat_member"]}))else{thread::sleep(Duration::from_secs(4));continue};
         for up in batch.as_array().ok_or("bad updates")? {
             let c = [
+                "/chat_member/chat/id",
                 "/message/chat/id",
                 "/edited_message/chat/id",
                 "/callback_query/message/chat/id",
@@ -808,7 +935,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 e.insert(if std::path::Path::new(&path).exists() {
                     serde_json::from_slice(&fs::read(&path)?)?
                 } else {
-                    Group::default()
+                    Group {
+                        greet: key < 0,
+                        ..Group::default()
+                    }
                 });
             }
             let g = groups.get_mut(&key).unwrap();
@@ -840,6 +970,11 @@ mod tests {
         fn call(&self, k: &str, v: V) -> Res<V> {
             let x = id(&v["user_id"]);
             self.0.borrow_mut().push((k.into(), v));
+            if k == "getChatAdministrators" {
+                return Ok(
+                    json!([{"status":"creator","user":{"first_name":"Sara","username":"sara"}},{"status":"administrator","is_anonymous":true,"user":{"first_name":"Hidden"}}]),
+                );
+            }
             if k == "getChatMember" {
                 return Ok(match x {
                     1 => json!({"status":"creator"}),
@@ -947,5 +1082,60 @@ mod tests {
         let a = Mock::default();
         a.run(&mut Group::default(), 1, "بن", 2);
         assert!(!a.has("banChatMember"))
+    }
+    #[test]
+    fn group_calls() {
+        let api = Mock::default();
+        let mut g = Group::default();
+        for t in [
+            "دیجی",
+            "@DG",
+            "ربات؟",
+            "لیست ادمین‌ها",
+            "/admins@dg",
+            "لیست مدیران",
+            "@dg لیست ادمین ها",
+            "/admins@other",
+        ] {
+            api.run(&mut g, 3, t, 0);
+        }
+        let calls = api.0.borrow();
+        let replies: Vec<_> = calls
+            .iter()
+            .filter(|(k, _)| k == "sendMessage")
+            .map(|(_, v)| s(&v["text"]))
+            .collect();
+        assert_eq!(replies.len(), 7);
+        assert!(
+            replies[3..]
+                .iter()
+                .all(|t| t.contains("@sara") && !t.contains("Hidden"))
+        );
+    }
+    #[test]
+    fn join_once_and_respect_toggle() {
+        let api = Mock::default();
+        let mut g = Group::default();
+        api.run(&mut g, 1, "خوشامد روشن", 0);
+        assert!(g.greet);
+        let chat = json!({"id":-1,"type":"supergroup","title":"Rust"});
+        let user = json!({"id":34,"first_name":"Maryam"});
+        let join = json!({"chat_member":{"chat":chat,"from":{"id":1,"is_bot":true},"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member","user":user}}});
+        let service = json!({"message":{"chat":chat,"from":user,"new_chat_members":[user]}});
+        let leave = json!({"message":{"chat":chat,"from":user,"left_chat_member":user}});
+        for up in [&join, &service, &leave, &service, &join, &leave] {
+            handle(&api, 99, "dg", &mut g, &mut Flood::default(), up).unwrap();
+        }
+        api.run(&mut g, 1, "خوشامد خاموش", 0);
+        assert!(!g.greet);
+        handle(&api, 99, "dg", &mut g, &mut Flood::default(), &join).unwrap();
+        assert_eq!(
+            api.0
+                .borrow()
+                .iter()
+                .filter(|(_, v)| s(&v["text"]).contains("Maryam"))
+                .count(),
+            2
+        );
     }
 }
