@@ -4,6 +4,10 @@ set +x
 umask 077
 if (( EUID != 0 )); then echo "Run with sudo bash"; exit 1; fi
 [[ -d /run/systemd/system ]] || { echo "systemd is required"; exit 1; }
+if ! command -v ffmpeg >/dev/null; then
+    apt-get update
+    env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if grep -qx '__BINARY__' "$0"; then
