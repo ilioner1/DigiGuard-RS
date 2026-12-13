@@ -577,15 +577,219 @@ fn list<T: std::fmt::Display>(a: impl Iterator<Item = T>) -> String {
         v.join("، ")
     }
 }
-fn panel(api: &impl Api, c: i64, g: &Group) -> Res<()> {
-    let mut keys=LOCKS.chunks(3).map(|row|row.iter().map(|k|json!({"text":format!("{} {k}",if g.locks.contains(*k){"🔒"}else{"🔓"}),"callback_data":format!("toggle:{k}")})).collect::<Vec<_>>()).collect::<Vec<_>>();
-    keys.push(vec![
-        json!({"text":if g.greet{"خوشامد ✅"}else{"خوشامد ❌"},"callback_data":"opt:greet"}),
-        json!({"text":if g.reports_off{"گزارش ❌"}else{"گزارش ✅"},"callback_data":"opt:reports"}),
-        json!({"text":if g.captcha{"کپچا ✅"}else{"کپچا ❌"},"callback_data":"opt:captcha"}),
-    ]);
-    api.call("sendMessage",json!({"chat_id":c,"text":"مدیریت قفل‌ها • برای تغییر روی گزینه بزنید","reply_markup":{"inline_keyboard":keys}}))?;
-    Ok(())
+fn respond(
+    api: &impl Api,
+    m: &V,
+    text: &str,
+    keys: Vec<Vec<V>>,
+    edit: bool,
+    html: bool,
+) -> Res<()> {
+    let mut p = json!({"chat_id":m["chat"]["id"],"text":text.chars().take(3900).collect::<String>(),"link_preview_options":{"is_disabled":true}});
+    if html {
+        p["parse_mode"] = json!("HTML")
+    }
+    if edit || !keys.is_empty() {
+        p["reply_markup"] = json!({"inline_keyboard":keys})
+    }
+    let method = if edit {
+        p["message_id"] = m["message_id"].clone();
+        "editMessageText"
+    } else {
+        if id(&m["message_id"]) > 0
+            && m["new_chat_members"].is_null()
+            && m["left_chat_member"].is_null()
+        {
+            p["reply_parameters"] =
+                json!({"message_id":m["message_id"],"allow_sending_without_reply":true});
+        }
+        if m["is_topic_message"] == true {
+            p["message_thread_id"] = m["message_thread_id"].clone()
+        }
+        "sendMessage"
+    };
+    api.call(method, p).map(|_| ())
+}
+fn button(t: &str, key: &str) -> V {
+    json!({"text":t,"callback_data":key})
+}
+fn state(on: bool) -> &'static str {
+    if on { "روشن" } else { "خاموش" }
+}
+fn summary(g: &Group) -> String {
+    let night = match g.night {
+        Some((a, b)) => format!("{:02}:{:02} تا {:02}:{:02}", a / 60, a % 60, b / 60, b % 60),
+        None => "خاموش".into(),
+    };
+    format!(
+        "⚙️ تنظیمات گروه\n\n🔒 قفل‌های فعال ◂ {}\n🌷 خوشامد ◂ {}\n🚩 گزارش ◂ {}\n🧩 کپچا ◂ {}\n⚠️ سقف اخطار ◂ {}\n🌙 قفل خودکار ◂ {}\n📢 عضویت اجباری ◂ {}",
+        if g.locks.is_empty() {
+            "ندارد".into()
+        } else {
+            list(g.locks.iter())
+        },
+        state(g.greet),
+        state(!g.reports_off),
+        state(g.captcha),
+        if g.limit == 0 { 3 } else { g.limit },
+        night,
+        if g.channel.is_empty() {
+            "خاموش"
+        } else {
+            &g.channel
+        }
+    )
+}
+fn menu(api: &impl Api, m: &V, g: &Group, page: &str, edit: bool) -> Res<()> {
+    let mut rows = vec![];
+    let title = match page {
+        "home" => {
+            rows.push(vec![
+                button("🔐 قفل‌ها", "ui:locks0"),
+                button("👥 فهرست‌ها", "ui:lists"),
+            ]);
+            rows.push(vec![
+                button("⚙️ تنظیمات", "ui:options"),
+                button("📖 راهنما", "ui:manual"),
+            ]);
+            rows.push(vec![button("بستن ✕", "ui:close")]);
+            format!(
+                "مدیریت گروه «{}»\n\nکدوم بخش رو باز کنم؟",
+                s(&m["chat"]["title"])
+            )
+        }
+        "locks0" | "locks1" => {
+            let first = page == "locks0";
+            let n = LOCKS.len().div_ceil(2);
+            let slice = if first { &LOCKS[..n] } else { &LOCKS[n..] };
+            for row in slice.chunks(2) {
+                rows.push(
+                    row.iter()
+                        .map(|k| {
+                            button(
+                                &format!("{} {k}", if g.locks.contains(*k) { "🔒" } else { "🔓" }),
+                                &format!("toggle:{k}"),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            rows.push(vec![
+                if first {
+                    button("صفحه بعد ◀", "ui:locks1")
+                } else {
+                    button("▶ صفحه قبل", "ui:locks0")
+                },
+                button("برگشت", "ui:home"),
+            ]);
+            format!(
+                "🔐 قفل‌های گروه  •  {} از ۲\nبرای تغییر وضعیت روی هر قفل بزن.",
+                if first { "۱" } else { "۲" }
+            )
+        }
+        "options" => {
+            for (label, key, val) in [
+                ("خوشامد", "greet", g.greet),
+                ("گزارش", "reports", !g.reports_off),
+                ("کپچا", "captcha", g.captcha),
+            ] {
+                rows.push(vec![button(
+                    &format!("{label}  •  {}", state(val)),
+                    &format!("opt:{key}"),
+                )])
+            }
+            rows.push(vec![button("برگشت", "ui:home")]);
+            summary(g)
+        }
+        "lists" => {
+            rows.push(vec![
+                button("مدیران ربات", "ui:mods"),
+                button("ویژه", "ui:vip"),
+            ]);
+            rows.push(vec![button("مسدود", "ui:bans"), button("سکوت", "ui:mutes")]);
+            rows.push(vec![
+                button("اخطارها", "ui:warns"),
+                button("فیلترها", "ui:filters"),
+            ]);
+            rows.push(vec![button("برگشت", "ui:home")]);
+            "👥 کدوم فهرست رو نشون بدم؟".into()
+        }
+        "mods" | "vip" | "bans" | "mutes" | "filters" | "warns" => {
+            rows.push(vec![button("برگشت", "ui:lists")]);
+            let (label, items) = match page {
+                "mods" => ("مدیران ربات", list(g.mods.iter())),
+                "vip" => ("اعضای ویژه", list(g.vip.iter())),
+                "bans" => ("مسدودها", list(g.banned.iter())),
+                "mutes" => (
+                    "سکوت",
+                    list(
+                        g.muted
+                            .iter()
+                            .filter(|(_, t)| **t == 0 || **t > now())
+                            .map(|(x, _)| x),
+                    ),
+                ),
+                "filters" => ("فیلترها", list(g.filters.iter())),
+                _ => (
+                    "اخطارها",
+                    list(g.warn.iter().map(|(x, n)| format!("{x} ({n})"))),
+                ),
+            };
+            format!("▫️ {label}\n\n{items}")
+        }
+        "help" | "manual" => {
+            for pair in [
+                [("👮 مدیریت", "mod"), ("🔐 قفل‌ها", "lock")],
+                [("🌷 خوشامد", "welcome"), ("🚩 گزارش", "report")],
+                [("🎨 استیکر", "sticker"), ("🎲 سرگرمی", "fun")],
+                [("💬 بگوو", "echo"), ("📋 همه دستورها", "all")],
+            ] {
+                rows.push(
+                    pair.iter()
+                        .map(|(t, k)| button(t, &format!("{page}:{k}")))
+                        .collect(),
+                );
+            }
+            if page == "manual" {
+                rows.push(vec![button("برگشت", "ui:home")])
+            }
+            "📖 راهنمای دستورات\n\nموضوع رو انتخاب کن تا مثال‌هاش رو ببینی.".into()
+        }
+        "close" => "پنل بسته شد ✅".into(),
+        _ => {
+            let (section, k) = page.split_once(':').ok_or("گزینه نامعتبر")?;
+            rows.push(vec![button("برگشت", &format!("ui:{section}"))]);
+            match k{
+                "mod"=>"👮 مدیریت\nروی پیام عضو ریپلای کن و یکی از این‌ها رو بفرست\nسکوت ۱۵ • لغو سکوت • اخطار • کسر اخطار • بن • رفع مسدودیت\n\nبرای دیدن مدیرها بنویس «لیست ادمین‌ها».",
+                "lock"=>"🔐 قفل‌ها\n«قفل لینک» برای بستن، «بازکردن لینک» برای باز کردن.\nبا «لیست قفل‌ها» همه گزینه‌ها رو ببین.",
+                "welcome"=>"🌷 خوشامد\nمثال\nتنظیم خوشامد سلام FIRST_NAME به GAP_NAME خوش اومدی 🌹\nبرای پیام تصویری، روی عکس ریپلای کن و بنویس «تنظیم خوشامد».",
+                "report"=>"🚩 گزارش\nروی پیام ریپلای کن و بنویس «گزارش» یا «گزارش تبلیغات». ادمین‌های غیرناشناس در یک پیام تگ می‌شن.",
+                "sticker"=>"🎨 استیکر\nروی عکس بنویس «عکس به استیکر». روی استیکر ثابت بنویس «استیکر به عکس».\n«پک من» لینک پک رو می‌ده. هرکس لینک رو داشته باشه می‌تونه پک رو ببینه.",
+                "echo"=>"💬 برای مدیرها و اعضای ویژه\n«بگوو سلام» رو بفرست تا پیام رو از طرف ربات بفرستم و دستور رو پاک کنم.\nبا «بگو سلام» دستور می‌مونه. اگه ریپلای کنی جواب به همون پیام می‌ره.",
+                "fun"=>"🎲 توی گروه یکی رو بفرست\nتاس • فوتبال • بسکتبال • دارت • بولینگ • جوک",
+                "all"=>HELP,_=>return Ok(())
+            }.into()
+        }
+    };
+    respond(api, m, &title, rows, edit, false)
+}
+fn member_result(api: &impl Api, m: &V, target: i64, action: &str) -> Res<()> {
+    let name = s(&m["reply_to_message"]["from"]["first_name"]);
+    let label = if name.is_empty() {
+        target.to_string()
+    } else {
+        escape(name)
+    };
+    respond(
+        api,
+        m,
+        &format!(
+            "<a href=\"tg://user?id={target}\">{label}</a> 〔<code>{target}</code>〕\n{action}"
+        ),
+        vec![],
+        false,
+        true,
+    )
 }
 fn alias(input: &str) -> String {
     for (from, to) in [
@@ -862,7 +1066,11 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             }
         }
     }
-    let say = |t: &str| api.say(c, t);
+    let say = |t: &str| respond(api, m, t, vec![], false, false);
+    if click && (cmd == "ui:help" || cmd.starts_with("ui:help:") || cmd.starts_with("help:")) {
+        api.call("answerCallbackQuery", json!({"callback_query_id":cb["id"]}))?;
+        return menu(api, m, g, cmd.strip_prefix("ui:").unwrap_or(cmd), true);
+    }
     if c > 0 {
         if edit || click {
             return Ok(());
@@ -892,11 +1100,10 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 return say("حذف شد");
             }
         }
-        return say(if cmd == "start" && !g.welcome.is_empty() {
-            &g.welcome
-        } else {
-            HELP
-        });
+        if cmd == "start" && !g.welcome.is_empty() {
+            return say(&g.welcome);
+        }
+        return menu(api, m, g, "help", false);
     }
     let time = now();
     if service && mid > 0 && g.locks.contains("پیام سیستمی") {
@@ -943,7 +1150,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             g.joins.insert(x, time);
             if g.greet {
                 let w = if g.welcome.is_empty() {
-                    "firstname، به groupname خوش آمدی 🌷"
+                    "سلام firstname جان 🌹\nبه «groupname» خوش اومدی!"
                 } else {
                     &g.welcome
                 };
@@ -986,6 +1193,21 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             )
             .map(|_| ())
         };
+        if cmd.starts_with("ui:")
+            || cmd.starts_with("manual:")
+            || cmd.starts_with("toggle:")
+            || cmd.starts_with("opt:")
+        {
+            let actor = api.member(c, u)?;
+            if !(allowed(&actor, "can_delete_messages") || (g.mods.contains(&u) && present(&actor)))
+            {
+                return answer("این پنل مخصوص مدیرهای گروهه.");
+            }
+            if cmd.starts_with("ui:") || cmd.starts_with("manual:") {
+                api.call("answerCallbackQuery", json!({"callback_query_id":cb["id"]}))?;
+                return menu(api, m, g, cmd.strip_prefix("ui:").unwrap_or(cmd), true);
+            }
+        }
         if cmd == "resolve" {
             let actor = api.member(c, u)?;
             if !admin(&actor) && !(g.mods.contains(&u) && present(&actor)) {
@@ -1006,7 +1228,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             }
             return answer("پاسخ اشتباه است یا این سؤال برای شما نیست");
         }
-        if cmd.starts_with("opt:") && allowed(&api.member(c, u)?, "can_delete_messages") {
+        if cmd.starts_with("opt:") {
             match cmd {
                 "opt:greet" => g.greet = !g.greet,
                 "opt:reports" => g.reports_off = !g.reports_off,
@@ -1019,17 +1241,32 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 _ => return answer("نامعتبر"),
             }
             answer("ذخیره شد")?;
-            api.delete(c, mid).ok();
-            return panel(api, c, g);
+            return menu(api, m, g, "options", true);
         }
         if let Some(k) = cmd.strip_prefix("toggle:") {
-            if LOCKS.contains(&k) && allowed(&api.member(c, u)?, "can_delete_messages") {
+            if LOCKS.contains(&k) {
                 if !g.locks.remove(k) {
                     g.locks.insert(k.into());
                 }
-                answer("ذخیره شد")?;
-                api.delete(c, mid).ok();
-                return panel(api, c, g);
+                answer(&format!(
+                    "{k} {}",
+                    if g.locks.contains(k) {
+                        "قفل شد 🔒"
+                    } else {
+                        "باز شد 🔓"
+                    }
+                ))?;
+                return menu(
+                    api,
+                    m,
+                    g,
+                    if LOCKS[..LOCKS.len().div_ceil(2)].contains(&k) {
+                        "locks0"
+                    } else {
+                        "locks1"
+                    },
+                    true,
+                );
             }
         }
         return answer("دسترسی ندارید");
@@ -1218,10 +1455,20 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 | "دیجیگارد"
                 | "ربات"
                 | "بات"
-                | "پینگ"
+                | "دیجی جان"
+                | "ربات جان"
+                | "دیجی هستی"
+                | "دیجی آنی"
         )
     {
-        return say("جانم 👋 آنلاینم!\nلیست ادمین‌ها • راهنما • پنل");
+        let first = s(&m["from"]["first_name"]);
+        let label = if first.is_empty() { "رفیق" } else { first };
+        let variants = [
+            format!("جانم {label}؟ 👀"),
+            format!("هستم {label} جان 🙋🏻"),
+            format!("بله {label}؟ 🌹"),
+        ];
+        return say(&variants[mid.unsigned_abs() as usize % variants.len()]);
     }
     if matches!(
         query,
@@ -1241,7 +1488,10 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         let Ok(result) = api.call("getChatAdministrators", json!({"chat_id":c})) else {
             return say("دریافت لیست ادمین‌ها از تلگرام ناموفق بود. دسترسی ربات را بررسی کنید.");
         };
-        let mut lines = vec!["👑 مدیران تلگرام".to_string()];
+        let mut lines = vec![format!(
+            "👥 ادمین‌های «{}»\n",
+            escape(s(&m["chat"]["title"]))
+        )];
         for role in ["creator", "administrator"] {
             for row in result.as_array().into_iter().flatten() {
                 if row["status"] != role || row["user"]["is_bot"] == true {
@@ -1253,19 +1503,28 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     "ادمین"
                 };
                 if row["is_anonymous"] == true {
-                    lines.push(format!("{label} ناشناس"));
+                    lines.push(format!("{}. {label} ناشناس", lines.len()));
                     continue;
                 }
                 let user = &row["user"];
                 let full = format!("{} {}", s(&user["first_name"]), s(&user["last_name"]))
                     .replace(['\r', '\n'], " ");
                 let tag = s(&user["username"]);
-                let suffix = if tag.is_empty() {
+                let x = id(&user["id"]);
+                let who = if full.trim().is_empty() {
+                    x.to_string()
+                } else {
+                    escape(full.trim())
+                };
+                let tag = if tag.is_empty() {
                     String::new()
                 } else {
-                    format!(" • @{tag}")
+                    format!(" • @{}", escape(tag))
                 };
-                lines.push(format!("{label} — {}{suffix}", full.trim()));
+                let icon = if role == "creator" { "👑" } else { "▫️" };
+                lines.push(format!(
+                    "{icon} <a href=\"tg://user?id={x}\">{who}</a>{tag} • <code>{x}</code>"
+                ));
             }
         }
         if lines.len() == 1 {
@@ -1274,7 +1533,16 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         if !g.mods.is_empty() {
             lines.push(format!("مدیران داخلی ربات\n{}", list(g.mods.iter())));
         }
-        return say(&lines.join("\n"));
+        let mut chunk = String::new();
+        for line in lines {
+            if chunk.len() + line.len() > 3750 {
+                respond(api, m, &chunk, vec![], false, true)?;
+                chunk.clear()
+            }
+            chunk.push_str(&line);
+            chunk.push('\n');
+        }
+        return respond(api, m, &chunk, vec![], false, true);
     }
     if matches!(query, "وضعیت خوشامد" | "خوشامد") {
         return say(if g.greet {
@@ -1284,8 +1552,8 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         });
     }
     match cmd {
-        "start" | "help" | "راهنما" => return say(HELP),
-        "ping" => return say("آنلاینم ✅"),
+        "start" | "help" | "راهنما" => return menu(api, m, g, "help", false),
+        "ping" | "پینگ" | "آنی" => return say("آنلاینم ✅"),
         "id" | "آیدی" => {
             return say(&format!(
                 "گروه {c}\nکاربر {}",
@@ -1309,14 +1577,25 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         "roles" | "لیست مدیران ربات" => {
             return say(&format!("مدیران منصوب مالک گروه\n{}", list(g.mods.iter())));
         }
-        "تنظیمات" | "settings" => {
+        "تنظیمات" | "settings" => return say(&summary(g)),
+        "info" | "اطلاعات" | "اطلاعات کاربر" | "مشخصات" => {
+            let x = if rid > 0 { rid } else { u };
+            let role = api.member(c, x)?;
+            let label = if role["status"] == "creator" {
+                "مالک"
+            } else if admin(&role) {
+                "ادمین"
+            } else if g.mods.contains(&x) {
+                "مدیر ربات"
+            } else if g.vip.contains(&x) {
+                "ویژه"
+            } else {
+                "عضو"
+            };
             return say(&format!(
-                "قفل‌ها {}\nکانال {}\nکپچا {}\nحد اخطار {}\nقفل خودکار {:?}",
-                list(g.locks.iter()),
-                g.channel,
-                g.captcha,
-                if g.limit == 0 { 3 } else { g.limit },
-                g.night
+                "👤 شناسه ◂ {x}\nسمت ◂ {label}\nاخطار ◂ {}\nپیام از شروع سرویس ◂ {}",
+                g.warn.get(&x).copied().unwrap_or(0),
+                g.activity.get(&x).copied().unwrap_or(0)
             ));
         }
         _ => (),
@@ -1338,7 +1617,27 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         return Ok(());
     }
     let can = |right: &str| delegated || allowed(&actor, right);
-    let done = || say("انجام شد ✅");
+    let done = || {
+        let result = match cmd {
+            "گزارش روشن" => "گزارش به ادمین‌ها فعال شد.",
+            "گزارش خاموش" => "گزارش به ادمین‌ها غیرفعال شد.",
+            "کپچا روشن" => "تأیید ورود اعضای جدید فعال شد.",
+            "کپچا خاموش" => "تأیید ورود اعضای جدید خاموش شد.",
+            "تنظیم خوشامد" => "پیام خوشامد ذخیره و فعال شد.",
+            "حذف خوشامد" => "متن خوشامد به حالت پیش‌فرض برگشت.",
+            "سنجاق" | "pin" | "سنجاق خاموش" => "پیام سنجاق شد.",
+            "حذف سنجاق" | "unpin" => "سنجاق پیام برداشته شد.",
+            "قفل های ضروری" | "قفل ضروری" | "قفل های اصلی" => {
+                "قفل‌های ضروری فعال شدن."
+            }
+            _ if cmd.starts_with("پاکسازی ") => "فهرست پاک شد.",
+            _ if cmd.starts_with("تایمر ") => "فاصلهٔ بین پیام‌ها تنظیم شد.",
+            _ if cmd.starts_with("لقب ") => "لقب مدیر ثبت شد.",
+            _ if cmd.starts_with("طول پیام ") => "محدودیت طول پیام به‌روز شد.",
+            _ => "تغییرات گروه ذخیره شد.",
+        };
+        say(&format!("✅ {result}"))
+    };
     let denied = || say("مجوز کافی ندارید.");
 
     if matches!(cmd, "گزارش روشن" | "گزارش خاموش") {
@@ -1718,7 +2017,17 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     g.vip.remove(&target);
                 }
             }
-            return say(&format!("{key} • {target} ✅"));
+            return member_result(
+                api,
+                m,
+                target,
+                match op {
+                    "mod" => "به مدیرهای ربات اضافه شد ✅",
+                    "demod" => "از مدیرهای ربات حذف شد.",
+                    "vip" => "عضو ویژه شد ⭐",
+                    _ => "از فهرست ویژه حذف شد.",
+                },
+            );
         }
         if !can("can_restrict_members") {
             return denied();
@@ -1747,13 +2056,22 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     let n = g.warn.entry(target).or_default();
                     *n += 1;
                     if *n < max {
-                        return say(&format!("اخطار {n} از {max}"));
+                        return member_result(api, m, target, &format!("⚠️ اخطار {n} از {max}"));
                     }
                 }
                 api.call("banChatMember", p)?;
                 g.warn.remove(&target);
                 g.banned.insert(target);
-                return say("کاربر مسدود شد.");
+                return member_result(
+                    api,
+                    m,
+                    target,
+                    if op == "warn" {
+                        "به سقف اخطار رسید و مسدود شد."
+                    } else {
+                        "از گروه مسدود شد."
+                    },
+                );
             }
             "unban" | "kick" => {
                 p["only_if_banned"] = json!(op == "unban");
@@ -1786,13 +2104,25 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             }
             _ => unreachable!(),
         }
-        return done();
+        let action = match op {
+            "mute" if rid > 0 && !arg.is_empty() => format!("🔇 برای {arg} دقیقه ساکت شد."),
+            "mute" => "🔇 در حالت سکوت قرار گرفت.".into(),
+            "unmute" => "🔊 از سکوت خارج شد.".into(),
+            "kick" => "از گروه اخراج شد.".into(),
+            "unban" => "رفع مسدودیت شد.".into(),
+            "subtract" => format!(
+                "اخطارهای باقی‌مانده ◂ {}",
+                g.warn.get(&target).copied().unwrap_or(0)
+            ),
+            _ => "اخطارهاش پاک شد.".into(),
+        };
+        return member_result(api, m, target, &action);
     }
     if !can("can_delete_messages") {
         return denied();
     }
     match cmd {
-        "پنل" | "panel" | "پیکربندی" => return panel(api, c, g),
+        "پنل" | "panel" | "پیکربندی" => return menu(api, m, g, "home", false),
         "لیست بن" => return say(&list(g.banned.iter())),
         "لیست سکوت" => {
             g.muted.retain(|_, t| *t == 0 || *t > time);
@@ -1808,8 +2138,14 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         "پاکسازی لیست فیلتر" => g.filters.clear(),
         "پاکسازی لیست اخطار" => g.warn.clear(),
         "حذف قفل خودکار" => g.night = None,
-        "خوشامد روشن" => g.greet = true,
-        "خوشامد خاموش" => g.greet = false,
+        "خوشامد روشن" | "خوشامد خاموش" => {
+            let on = cmd.ends_with("روشن");
+            if g.greet == on {
+                return say(&format!("خوشامدگویی از قبل {} بود.", state(on)));
+            }
+            g.greet = on;
+            return say(&format!("🌷 خوشامدگویی {} شد.", state(on)));
+        }
         "کپچا روشن" => g.captcha = true,
         "کپچا خاموش" => {
             g.captcha = false;
@@ -1886,10 +2222,24 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     "زمان رگبار" if (5..=120).contains(&n) => g.seconds = n as i64,
                     "تعداد اخطار" if (1..=10).contains(&n) => g.limit = n,
                     "قفل" | "lock" if LOCKS.contains(&arg) => {
-                        g.locks.insert(arg.into());
+                        return say(&format!(
+                            "🔒 {arg} {}",
+                            if g.locks.insert(arg.into()) {
+                                "قفل شد."
+                            } else {
+                                "از قبل قفل بود."
+                            }
+                        ));
                     }
                     "باز کردن" | "بازکردن" | "unlock" if LOCKS.contains(&arg) => {
-                        g.locks.remove(arg);
+                        return say(&format!(
+                            "🔓 {arg} {}",
+                            if g.locks.remove(arg) {
+                                "باز شد."
+                            } else {
+                                "از قبل باز بود."
+                            }
+                        ));
                     }
                     "افزودن پاسخ" if creator => {
                         if let Some((q, a)) = arg.split_once('=') {
@@ -1903,7 +2253,17 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     }
                     _ => return say("پارامتر یا مجوز معتبر نیست. راهنما را ببینید."),
                 }
-                return done();
+                let outcome = match k {
+                    "فیلتر" | "فیلتر کردن" => "عبارت به فیلترها اضافه شد.",
+                    "حذف فیلتر" => "عبارت از فیلترها حذف شد.",
+                    "افزودن پاسخ" => "پاسخ خودکار ثبت شد.",
+                    "حذف پاسخ" => "پاسخ خودکار حذف شد.",
+                    "تنظیم خوشامد" => "پیام خوشامد ذخیره و فعال شد.",
+                    "تنظیم قوانین" => "قوانین گروه ثبت شد.",
+                    "تنظیم لینک" => "لینک گروه ذخیره شد.",
+                    _ => return say(&format!("✅ {k} ◂ {arg}")),
+                };
+                return say(outcome);
             }
             return Ok(());
         }
@@ -2375,5 +2735,61 @@ mod tests {
         assert_eq!(b.0.borrow()[0].1["user_id"], 55);
         assert_eq!(a.0.borrow()[1].1["user_id"], 56);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn group_reply_in_topic() {
+        let a = Mock::default();
+        let msg = json!({"message":{"chat":{"id":-1},"from":{"id":44,"first_name":"سارا"},"message_id":123,"is_topic_message":true,"message_thread_id":12,"text":"دیجی"}});
+        handle(
+            &a,
+            99,
+            "dg",
+            &mut Group::default(),
+            &mut Flood::default(),
+            &msg,
+        )
+        .unwrap();
+        let calls = a.0.borrow();
+        let p = &calls.last().unwrap().1;
+        assert_eq!(p["reply_parameters"]["message_id"], 123);
+        assert_eq!(p["message_thread_id"], 12);
+        assert!(s(&p["text"]).contains("سارا"));
+    }
+    #[test]
+    fn menu_edits_and_authorizes() {
+        let mut g = Group::default();
+        for (uid, action, edits) in [
+            (3, "ui:lists", false),
+            (3, "ui:help", true),
+            (3, "help:echo", true),
+            (3, "toggle:لینک", false),
+            (2, "ui:locks0", true),
+            (2, "toggle:لینک", true),
+            (2, "ui:close", true),
+        ] {
+            let a = Mock::default();
+            handle(&a,99,"dg",&mut g,&mut Flood::default(),&json!({"callback_query":{"id":"test","from":{"id":uid},"message":{"message_id":12,"chat":{"id":-1}},"data":action}})).unwrap();
+            assert!(a.has("answerCallbackQuery"));
+            assert_eq!(a.has("editMessageText"), edits);
+            assert!(!a.has("deleteMessage") && !a.has("sendMessage"));
+        }
+        assert!(g.locks.contains("لینک"));
+    }
+    #[test]
+    fn specific_replies() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        for cmd in ["سکوت ۱۵", "قفل لینک", "قفل لینک", "تنظیمات"] {
+            a.run(&mut g, 1, cmd, 4)
+        }
+        let calls = a.0.borrow();
+        let lines: Vec<_> = calls
+            .iter()
+            .filter(|(k, _)| k == "sendMessage")
+            .map(|(_, v)| s(&v["text"]))
+            .collect();
+        assert!(lines[0].contains("15 دقیقه") && lines[0].contains("id=4"));
+        assert!(lines[1].contains("قفل شد") && lines[2].contains("از قبل"));
+        assert!(!lines[3].contains("None") && !lines[3].contains("false"));
     }
 }
