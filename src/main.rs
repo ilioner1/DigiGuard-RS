@@ -28,6 +28,26 @@ const LOCKS: &[&str] = &[
     "بازی",
     "ویدیو مسیج",
     "منشن",
+    "اسلش",
+    "انگلیسی",
+    "فارسی",
+    "شماره",
+    "هایپر",
+    "بولد",
+    "ایتالیک",
+    "کد متن",
+    "ریپلای",
+    "پیام طولانی",
+    "ایموجی",
+    "دکمه شیشه ای",
+    "ویرایش",
+    "اپلیکیشن",
+    "پیام سیستمی",
+    "رسانه",
+    "اینلاین",
+    "پیام کوتاه",
+    "ربات",
+    "دستورات",
 ];
 type Res<T> = Result<T, &'static str>;
 fn now() -> i64 {
@@ -76,6 +96,22 @@ struct Group {
     muted: Map<i64, i64>,
     welcome: String,
     greet: bool,
+    reports_off: bool,
+    media: Option<(String, String, String)>,
+    length: Option<(usize, usize)>,
+    slow: i64,
+    #[serde(skip)]
+    last: Map<i64, i64>,
+    #[serde(skip)]
+    activity: Map<i64, usize>,
+    #[serde(skip)]
+    reported: Map<i64, i64>,
+    #[serde(skip)]
+    reporters: Map<i64, i64>,
+    #[serde(skip)]
+    next_report: i64,
+    #[serde(skip)]
+    recent: std::collections::VecDeque<(i64, i64, i64)>,
     #[serde(skip)]
     joins: Map<i64, i64>,
     rules: String,
@@ -111,6 +147,47 @@ impl Group {
         }) || self.filters.iter().any(|w| t.contains(w))
             || self.locks.iter().any(|k| match k.as_str() {
                 "گروه" => true,
+                "رسانه" => [
+                    "photo",
+                    "animation",
+                    "document",
+                    "sticker",
+                    "video",
+                    "video_note",
+                    "voice",
+                    "audio",
+                ]
+                .iter()
+                .any(|k| m[*k].is_object() || m[*k].is_array()),
+                "اینلاین" => m["via_bot"].is_object(),
+                "پیام کوتاه" => m["text"].is_string() && t.chars().count() < 3,
+                "دستورات" => entity("bot_command"),
+                "اسلش" => t.starts_with('/'),
+                "انگلیسی" => t.chars().any(|ch| ch.is_ascii_alphabetic()),
+                "فارسی" => t
+                    .chars()
+                    .any(|ch| ('؀'..='ۿ').contains(&ch) && ch.is_alphabetic()),
+                "شماره" => {
+                    entity("phone_number")
+                        || t.split(|ch: char| !ch.is_ascii_digit())
+                            .any(|n| n.len() >= 10)
+                }
+                "هایپر" => entity("text_link"),
+                "بولد" => entity("bold"),
+                "ایتالیک" => entity("italic"),
+                "کد متن" => entity("code") || entity("pre"),
+                "ریپلای" => m["reply_to_message"].is_object(),
+                "پیام طولانی" => t.chars().count() > 500,
+                "ایموجی" => {
+                    entity("custom_emoji")
+                        || t.chars()
+                            .any(|ch| matches!(ch as u32,0x1f300..=0x1faff|0x2600..=0x27bf))
+                }
+                "دکمه شیشه ای" => m["reply_markup"].is_object(),
+                "ویرایش" => m["edit_date"].is_number(),
+                "اپلیکیشن" => s(&m["document"]["file_name"])
+                    .to_lowercase()
+                    .ends_with(".apk"),
                 "لینک" => {
                     entity("url")
                         || entity("text_link")
@@ -217,10 +294,213 @@ fn list<T: std::fmt::Display>(a: impl Iterator<Item = T>) -> String {
     }
 }
 fn panel(api: &impl Api, c: i64, g: &Group) -> Res<()> {
-    let keys=LOCKS.chunks(3).map(|row|row.iter().map(|k|json!({"text":format!("{} {k}",if g.locks.contains(*k){"🔒"}else{"🔓"}),"callback_data":format!("toggle:{k}")})).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let mut keys=LOCKS.chunks(3).map(|row|row.iter().map(|k|json!({"text":format!("{} {k}",if g.locks.contains(*k){"🔒"}else{"🔓"}),"callback_data":format!("toggle:{k}")})).collect::<Vec<_>>()).collect::<Vec<_>>();
+    keys.push(vec![
+        json!({"text":if g.greet{"خوشامد ✅"}else{"خوشامد ❌"},"callback_data":"opt:greet"}),
+        json!({"text":if g.reports_off{"گزارش ❌"}else{"گزارش ✅"},"callback_data":"opt:reports"}),
+        json!({"text":if g.captcha{"کپچا ✅"}else{"کپچا ❌"},"callback_data":"opt:captcha"}),
+    ]);
     api.call("sendMessage",json!({"chat_id":c,"text":"مدیریت قفل‌ها • برای تغییر روی گزینه بزنید","reply_markup":{"inline_keyboard":keys}}))?;
     Ok(())
 }
+fn alias(input: &str) -> String {
+    for (from, to) in [
+        ("افزودن مدیر", "تنظیم مدیر"),
+        ("عزل مدیر", "حذف مدیر"),
+        ("غزل مدیر", "حذف مدیر"),
+        ("افزودن ویژه", "تنظیم ویژه"),
+        ("عزل ویژه", "حذف ویژه"),
+        ("رفع مسدودیت", "حذف بن"),
+        ("رفع بن", "حذف بن"),
+        ("لغو سکوت", "حذف سکوت"),
+        ("رفع سکوت", "حذف سکوت"),
+        ("کسر اخطار", "کسر"),
+        ("لیست کاربران مدیر", "لیست مدیران ربات"),
+        ("لیست کاربران ویژه", "لیست ویژه"),
+        ("عزل کاربران مدیر", "پاکسازی لیست مدیران"),
+        ("عزل کاربران ویژه", "پاکسازی لیست ویژه"),
+        ("تنظیم خوشامدگویی", "تنظیم خوشامد"),
+        ("تنظیم خوش آمد", "تنظیم خوشامد"),
+        ("رفع فیلتر", "حذف فیلتر"),
+        ("پاکسازی لیست فیلتر", "پاکسازی فیلتر"),
+        ("پاکسازی لیست اخطار", "پاکسازی اخطار"),
+        ("بازکردن", "باز کردن"),
+    ] {
+        if input == from {
+            return to.into();
+        }
+        if let Some(t) = input.strip_prefix(from).and_then(|v| v.strip_prefix(' ')) {
+            return format!("{to} {t}");
+        }
+    }
+    input.into()
+}
+fn lock_name(k: &str) -> &str {
+    match k {
+        "همگانی" => "گروه",
+        "تگ" => "آیدی",
+        "اد ربات" => "ربات",
+        "مکان" => "موقعیت",
+        "هایپر لینک" => "هایپر",
+        "ویدیو" | "ویدئو" => "فیلم",
+        "یوزرنیم" | "ایدی" => "آیدی",
+        "موزیک" => "صوت",
+        "فروارد" => "فوروارد",
+        "لوکیشن" => "موقعیت",
+        "بازی تلگرامی" => "بازی",
+        "ریپلی" => "ریپلای",
+        _ => k,
+    }
+}
+fn escape(t: &str) -> String {
+    t.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+fn report(api: &impl Api, g: &mut Group, m: &V, reason: &str, time: i64) -> Res<()> {
+    let c = id(&m["chat"]["id"]);
+    let u = id(&m["from"]["id"]);
+    let target = id(&m["reply_to_message"]["message_id"]);
+    if g.reports_off {
+        return api.say(c, "گزارش در این گروه غیرفعال است.");
+    }
+    g.reported.retain(|_, until| *until > time);
+    g.reporters.retain(|_, until| *until > time);
+    if g.reporters.contains_key(&u)
+        || (target > 0 && g.reported.contains_key(&target))
+        || g.next_report > time
+    {
+        return Ok(());
+    }
+    let Ok(rows) = api.call("getChatAdministrators", json!({"chat_id":c})) else {
+        return api.say(c, "دریافت فهرست مدیران ممکن نشد.");
+    };
+    let mut seen = Set::new();
+    let mut tags = Vec::new();
+    for row in rows.as_array().into_iter().flatten() {
+        let user = &row["user"];
+        let x = id(&user["id"]);
+        if x <= 0 || user["is_bot"] == true || row["is_anonymous"] == true || !seen.insert(x) {
+            continue;
+        }
+        let first = s(&user["first_name"])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let label = if first.is_empty() {
+            "مدیر".to_owned()
+        } else {
+            first.chars().take(14).collect()
+        };
+        tags.push(format!(
+            r#"<a href="tg://user?id={x}">{}</a>"#,
+            escape(&label)
+        ));
+    }
+    if tags.is_empty() {
+        return api.say(c, "ادمین غیرناشناس برای تگ پیدا نشد.");
+    }
+    let mut body = format!("🚩 <b>گزارش برای مدیران</b>\n{}", tags.join(" · "));
+    if !reason.is_empty() {
+        body.push_str(&format!(
+            "\nتوضیح کاربر: {}",
+            escape(&reason.chars().take(180).collect::<String>())
+        ))
+    }
+    let mut p = json!({"chat_id":c,"parse_mode":"HTML","text":body,"link_preview_options":{"is_disabled":true},"reply_parameters":{"message_id":if target>0{target}else{id(&m["message_id"])}}});
+    p["reply_markup"] =
+        json!({"inline_keyboard":[[{"text":"✅ رسیدگی شد","callback_data":"resolve"}]]});
+    if m["is_topic_message"] == true {
+        p["message_thread_id"] = m["message_thread_id"].clone()
+    }
+    api.call("sendMessage", p)?;
+    g.reporters.insert(u, time + 60);
+    if target > 0 {
+        g.reported.insert(target, time + 300);
+    }
+    g.next_report = time + 10;
+    Ok(())
+}
+fn welcome_text(w: &str, g: &Group, m: &V, member: &V, name: &str, time: i64) -> String {
+    let x = id(&member["id"]);
+    let c = id(&m["chat"]["id"]);
+    let local = time + 12600;
+    let mut days = local / 86400;
+    let mut year = 1970;
+    let leap = |y: i64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    while days >= 365 + i64::from(leap(year)) {
+        days -= 365 + i64::from(leap(year));
+        year += 1;
+    }
+    let mut month = 1;
+    for n in [
+        31,
+        28 + i64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ] {
+        if days < n {
+            break;
+        }
+        days -= n;
+        month += 1;
+    }
+    let day = days + 1;
+    let role = if g.mods.contains(&x) {
+        "مدیر ربات"
+    } else if g.vip.contains(&x) {
+        "ویژه"
+    } else {
+        "عضو"
+    };
+    let fields = [
+        ("FIRST_NAME", s(&member["first_name"])),
+        ("LAST_NAME", s(&member["last_name"])),
+        ("USERNAME", s(&member["username"])),
+        ("USERID", &x.to_string()),
+        ("CHATID", &c.to_string()),
+        ("GAP_NAME", s(&m["chat"]["title"])),
+        ("BOTUSER", name),
+        ("PERSON", role),
+        (
+            "TIME",
+            &format!("{:02}:{:02}", local / 3600 % 24, local / 60 % 60),
+        ),
+        ("DATE", &format!("{year}-{month:02}-{day:02}")),
+        ("YEAR", &year.to_string()),
+        ("MONTH", &format!("{month:02}")),
+        ("DAY", &format!("{day:02}")),
+        ("firstname", s(&member["first_name"])),
+        ("lastname", s(&member["last_name"])),
+        ("groupname", s(&m["chat"]["title"])),
+        ("userid", &x.to_string()),
+        ("tag", s(&member["username"])),
+        ("grouprules", &g.rules),
+        ("grouplink", &g.link),
+    ];
+    let mut rest = w;
+    let mut out = String::new();
+    while !rest.is_empty() {
+        if let Some((key, value)) = fields.iter().find(|(k, _)| rest.starts_with(*k)) {
+            out.push_str(value);
+            rest = &rest[key.len()..];
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
 fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up: &V) -> Res<()> {
     let me = &up["my_chat_member"];
     if me.is_object() {
@@ -284,6 +564,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         s(&m["caption"])
     });
     let mut cmd = text.trim_start_matches(['/', '!']);
+    let addressed;
     if text.starts_with('/') {
         let (head, tail) = cmd.split_once(' ').unwrap_or((cmd, ""));
         if let Some((a, b)) = head.split_once('@') {
@@ -291,6 +572,9 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 cmd = ""
             } else if tail.is_empty() {
                 cmd = a
+            } else {
+                addressed = format!("{a} {tail}");
+                cmd = &addressed;
             }
         }
     }
@@ -328,6 +612,19 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         });
     }
     let time = now();
+    if service && mid > 0 && g.locks.contains("پیام سیستمی") {
+        api.delete(c, mid).ok();
+    }
+    if !service && !edit && !click && mid > 0 {
+        g.recent.push_back((
+            mid,
+            id(&m["message_thread_id"]),
+            m["date"].as_i64().unwrap_or(time),
+        ));
+        if g.recent.len() > 500 {
+            g.recent.pop_front();
+        }
+    }
     if let Some(left) = m["left_chat_member"]["id"].as_i64() {
         g.joins.remove(&left);
         g.mods.remove(&left);
@@ -339,6 +636,20 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         g.joins.retain(|_, t| time - *t < 60);
         for member in users {
             let x = id(&member["id"]);
+            if member["is_bot"] == true
+                && x != bot
+                && g.locks.contains("ربات")
+                && !g.joins.contains_key(&x)
+            {
+                g.joins.insert(x, time);
+                if !admin(&api.member(c, x)?) {
+                    api.call(
+                        "unbanChatMember",
+                        json!({"chat_id":c,"user_id":x,"only_if_banned":false}),
+                    )?;
+                }
+                continue;
+            }
             if member["is_bot"] == true || g.joins.contains_key(&x) {
                 continue;
             }
@@ -349,14 +660,19 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 } else {
                     &g.welcome
                 };
-                say(&w
-                    .replace("groupname", s(&m["chat"]["title"]))
-                    .replace("firstname", s(&member["first_name"]))
-                    .replace("lastname", s(&member["last_name"]))
-                    .replace("userid", &x.to_string())
-                    .replace("tag", s(&member["username"]))
-                    .replace("grouprules", &g.rules)
-                    .replace("grouplink", &g.link))?
+                let greeting = welcome_text(w, g, m, member, name, time);
+                if let Some((method, param, file)) = &g.media {
+                    let mut p = json!({"chat_id":c});
+                    p[param.as_str()] = json!(file);
+                    if param != "sticker" {
+                        p["caption"] = json!(greeting.chars().take(1000).collect::<String>())
+                    }
+                    if api.call(method, p).is_err() {
+                        say(&greeting)?
+                    }
+                } else {
+                    say(&greeting)?
+                }
             }
             if g.captcha && !g.protected(x) {
                 let a = (x + time) % 8 + 1;
@@ -383,6 +699,15 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             )
             .map(|_| ())
         };
+        if cmd == "resolve" {
+            let actor = api.member(c, u)?;
+            if !admin(&actor) && !(g.mods.contains(&u) && present(&actor)) {
+                return answer("فقط مدیران");
+            }
+            answer("گزارش بسته شد")?;
+            api.call("editMessageText",json!({"chat_id":c,"message_id":mid,"text":"✅ مدیر گروه به این گزارش رسیدگی کرد.","reply_markup":{"inline_keyboard":[]}}))?;
+            return Ok(());
+        }
         if cmd.starts_with("check:") {
             if g.pending
                 .get(&u)
@@ -393,6 +718,22 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 return api.delete(c, mid);
             }
             return answer("پاسخ اشتباه است یا این سؤال برای شما نیست");
+        }
+        if cmd.starts_with("opt:") && allowed(&api.member(c, u)?, "can_delete_messages") {
+            match cmd {
+                "opt:greet" => g.greet = !g.greet,
+                "opt:reports" => g.reports_off = !g.reports_off,
+                "opt:captcha" => {
+                    g.captcha = !g.captcha;
+                    if !g.captcha {
+                        g.pending.clear()
+                    }
+                }
+                _ => return answer("نامعتبر"),
+            }
+            answer("ذخیره شد")?;
+            api.delete(c, mid).ok();
+            return panel(api, c, g);
         }
         if let Some(k) = cmd.strip_prefix("toggle:") {
             if LOCKS.contains(&k) && allowed(&api.member(c, u)?, "can_delete_messages") {
@@ -409,6 +750,12 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     let reply = &m["reply_to_message"];
     let rid = id(&reply["from"]["id"]);
     let rmid = id(&reply["message_id"]);
+    let prefix = format!("@{name} ");
+    if let Some(rest) = cmd.strip_prefix(&prefix) {
+        cmd = rest
+    }
+    let rewritten = alias(cmd);
+    cmd = &rewritten;
     let compact = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let mention = format!("@{name}");
     let query = compact
@@ -423,6 +770,22 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         cmd = "خوشامد خاموش";
     }
     let controls = [
+        "لینک موقت",
+        "لینک یکبار مصرف",
+        "آمار فعالان",
+        "تگ فعالان",
+        "تایمر",
+        "طول پیام",
+        "لقب",
+        "هایپر",
+        "رفع سکوت ها",
+        "بگو",
+        "بگوو",
+        "کپی",
+        "تکرار",
+        "say",
+        "کسر",
+        "گزارش",
         "بن",
         "حذف بن",
         "اخراج",
@@ -473,7 +836,12 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     .is_some_and(|rest| rest.starts_with(' '))
         });
     let flood = !edit && g.locks.contains("رگبار") && f.hit(c, u, time, g);
-    let violation = flood || g.pending.contains_key(&u) || g.blocked(m, &text, time);
+    let bad_length = g
+        .length
+        .is_some_and(|(a, b)| !text.is_empty() && !(a..=b).contains(&text.chars().count()));
+    let fast = !edit && g.slow > 0 && g.last.get(&u).is_some_and(|t| time - t < g.slow);
+    let violation =
+        flood || fast || bad_length || g.pending.contains_key(&u) || g.blocked(m, &text, time);
     if !g.protected(u) && (violation || !g.channel.is_empty()) && !admin(&api.member(c, u)?) {
         if violation {
             return api.delete(c, mid);
@@ -486,6 +854,69 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     }
     if edit {
         return Ok(());
+    }
+    if g.slow > 0 {
+        g.last.retain(|_, t| time - *t < g.slow);
+        g.last.insert(u, time);
+    }
+    *g.activity.entry(u).or_default() += 1;
+    if query == "آمار من" || query == "آمار کاربر" {
+        let x = if rid > 0 { rid } else { u };
+        return say(&format!(
+            "شناسه {x} • تعداد پیام از شروع سرویس {} • اخطار {}",
+            g.activity.get(&x).copied().unwrap_or(0),
+            g.warn.get(&x).copied().unwrap_or(0)
+        ));
+    }
+    if query == "لیست قفل ها" || query == "قفل ها" {
+        return say(&list(LOCKS.iter()));
+    }
+    if query == "راهنمای قفل ها" {
+        return say(&format!("قفل لینک • بازکردن لینک\n{}", list(LOCKS.iter())));
+    }
+    if query == "راهنمای گزارش" {
+        return say("روی پیام موردنظر ریپلای کن و بنویس گزارش یا گزارش همراه توضیح.");
+    }
+    if matches!(query, "تاس" | "دارت" | "بسکتبال" | "فوتبال" | "بولینگ") {
+        let icon = match query {
+            "دارت" => "🎯",
+            "بسکتبال" => "🏀",
+            "فوتبال" => "⚽",
+            "بولینگ" => "🎳",
+            _ => "🎲",
+        };
+        api.call("sendDice", json!({"chat_id":c,"emoji":icon}))?;
+        return Ok(());
+    }
+    if !matches!(query, "گزارش روشن" | "گزارش خاموش") {
+        let (word, reason) = query.split_once(' ').unwrap_or((query, ""));
+        if matches!(word, "گزارش" | "ریپورت" | "report" | "گزارشات") || query == "تگ ادمین ها"
+        {
+            return report(api, g, m, reason, time);
+        }
+    }
+    if query == "وضعیت من" || query == "اخطارهای من" {
+        return say(&format!(
+            "شناسه {u} • اخطار {} از {}",
+            g.warn.get(&u).copied().unwrap_or(0),
+            if g.limit == 0 { 3 } else { g.limit }
+        ));
+    }
+    if query == "آمار گروه" || query == "تعداد اعضا" {
+        let n = api.call("getChatMemberCount", json!({"chat_id":c}))?;
+        return say(&format!(
+            "👥 اعضا {n}\nقفل‌های فعال {} • فیلترها {}",
+            g.locks.len(),
+            g.filters.len()
+        ));
+    }
+    if query == "جوک" {
+        let jokes = [
+            "به ربات گفتم خودت رو جای من بذار، منو از گروه حذف کرد! 😅",
+            "به اینترنت گفتم یه لحظه صبر کن، از اون روز داره لود می‌شه!",
+            "گفتند آدم باید روی پای خودش بایسته، صندلی‌مو بردن!",
+        ];
+        return say(jokes[time as usize % jokes.len()]);
     }
     if query.eq_ignore_ascii_case(&mention)
         || matches!(
@@ -609,12 +1040,308 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     let actor = api.member(c, u)?;
     let delegated = g.mods.contains(&u) && present(&actor);
     let creator = actor["status"] == "creator";
-    if !admin(&actor) && !delegated {
+    let echo = matches!(
+        cmd.split_once(' ').map_or(cmd, |(a, _)| a),
+        "بگو" | "بگوو" | "say"
+    );
+    if !admin(&actor) && !delegated && !(echo && g.vip.contains(&u) && present(&actor)) {
         return Ok(());
     }
     let can = |right: &str| delegated || allowed(&actor, right);
     let done = || say("انجام شد ✅");
     let denied = || say("مجوز کافی ندارید.");
+
+    if matches!(cmd, "گزارش روشن" | "گزارش خاموش") {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        g.reports_off = cmd.ends_with("خاموش");
+        return done();
+    }
+    if matches!(cmd, "لیست پاسخ" | "لیست پاسخ ها") {
+        return say(&list(g.answers.keys()));
+    }
+    if matches!(cmd, "لیست اخطارها" | "لیست اخطار") {
+        return say(&list(g.warn.iter().map(|(x, n)| format!("{x} • {n}"))));
+    }
+    if matches!(cmd, "قفل های ضروری" | "قفل ضروری" | "قفل های اصلی") {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        for k in [
+            "لینک",
+            "رگبار",
+            "فوروارد",
+            "هایپر",
+            "دکمه شیشه ای",
+            "اپلیکیشن",
+        ] {
+            g.locks.insert(k.into());
+        }
+        return done();
+    }
+    if matches!(
+        cmd,
+        "پاکسازی بن ها"
+            | "پاکسازی لیست بن ها"
+            | "پاکسازی سکوت ها"
+            | "رفع سکوت ها"
+            | "حذف سکوت ها"
+    ) {
+        if !creator {
+            return denied();
+        }
+        let unban = cmd.contains("بن");
+        let targets: Vec<_> = if unban {
+            g.banned.iter().copied().collect()
+        } else {
+            g.muted.keys().copied().collect()
+        };
+        let permissions = if unban {
+            V::Null
+        } else {
+            api.call("getChat", json!({"chat_id":c}))?["permissions"].clone()
+        };
+        let mut count = 0;
+        for x in targets.iter().take(20) {
+            let result = if unban {
+                api.call(
+                    "unbanChatMember",
+                    json!({"chat_id":c,"user_id":x,"only_if_banned":true}),
+                )
+            } else {
+                api.call("restrictChatMember",json!({"chat_id":c,"user_id":x,"permissions":permissions,"use_independent_chat_permissions":true}))
+            };
+            if result.is_ok() {
+                if unban {
+                    g.banned.remove(x);
+                } else {
+                    g.muted.remove(x);
+                }
+                count += 1;
+            }
+        }
+        return say(&format!(
+            "رفع محدودیت {count} نفر • باقی‌مانده {}",
+            targets.len() - count
+        ));
+    }
+    if cmd == "لینک موقت" || cmd == "لینک یکبار مصرف" {
+        if !allowed(&actor, "can_invite_users") {
+            return denied();
+        }
+        let mut p = json!({"chat_id":c,"expire_date":time+3600});
+        if cmd == "لینک یکبار مصرف" {
+            p["member_limit"] = json!(1)
+        }
+        let link = api.call("createChatInviteLink", p)?;
+        return say(s(&link["invite_link"]));
+    }
+    if let Some(arg) = cmd.strip_prefix("تایمر ") {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        let Ok(n @ 0..=3600) = arg.parse::<i64>() else {
+            return say("تایمر بین صفر و ۳۶۰۰ ثانیه است.");
+        };
+        g.slow = n;
+        g.last.clear();
+        return done();
+    }
+    if let Some(arg) = cmd.strip_prefix("طول پیام ") {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        let mut it = arg.split_whitespace();
+        if let (Some(Ok(a)), Some(Ok(b))) = (
+            it.next().map(str::parse::<usize>),
+            it.next().map(str::parse::<usize>),
+        ) {
+            if a <= b && b <= 4096 {
+                g.length = if b == 0 { None } else { Some((a, b)) };
+                return done();
+            }
+        }
+        return say("مثال • طول پیام ۳ ۵۰۰");
+    }
+    if cmd == "تنظیم خوشامد" && rmid > 0 {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        for (field, method, param) in [
+            ("photo", "sendPhoto", "photo"),
+            ("animation", "sendAnimation", "animation"),
+            ("video", "sendVideo", "video"),
+            ("sticker", "sendSticker", "sticker"),
+            ("voice", "sendVoice", "voice"),
+            ("audio", "sendAudio", "audio"),
+        ] {
+            let item = reply[field]
+                .as_array()
+                .and_then(|a| a.last())
+                .unwrap_or(&reply[field]);
+            if let Some(file) = item["file_id"].as_str() {
+                g.media = Some((method.into(), param.into(), file.to_owned()));
+                g.welcome = s(&reply["caption"]).into();
+                g.greet = true;
+                return done();
+            }
+        }
+        if let Some(t) = reply["text"].as_str() {
+            g.welcome = t.into();
+            g.media = None;
+            g.greet = true;
+            return done();
+        }
+        return say("روی متن، استیکر، عکس، ویدیو، گیف، آهنگ یا ویس ریپلای کنید.");
+    }
+    if cmd == "حذف خوشامد" {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        g.media = None;
+    }
+    if cmd == "حذف قفل خودکار" {
+        if !can("can_delete_messages") {
+            return denied();
+        }
+        g.night = None;
+        return done();
+    }
+    if matches!(cmd, "آمار فعالان" | "تگ فعالان") {
+        let mut users: Vec<_> = g.activity.iter().collect();
+        users.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        let lines = users
+            .iter()
+            .take(10)
+            .enumerate()
+            .map(|(i, (x, n))| {
+                if cmd == "تگ فعالان" {
+                    format!(r#"<a href="tg://user?id={x}">نفر {}</a> · {n}"#, i + 1)
+                } else {
+                    format!("{x} • {n}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        api.call("sendMessage",json!({"chat_id":c,"text":format!("فعال‌ترین اعضا از شروع سرویس\n{lines}"),"parse_mode":"HTML"}))?;
+        return Ok(());
+    }
+    if cmd == "سنجاق خاموش" && rmid > 0 {
+        if !allowed(&actor, "can_pin_messages") {
+            return denied();
+        }
+        api.call(
+            "pinChatMessage",
+            json!({"chat_id":c,"message_id":rmid,"disable_notification":true}),
+        )?;
+        return done();
+    }
+    if cmd == "حذف تمام سنجاق ها" {
+        if !allowed(&actor, "can_pin_messages") {
+            return denied();
+        }
+        api.call("unpinAllChatMessages", json!({"chat_id":c}))?;
+        return done();
+    }
+    if let Some(arg) = cmd.strip_prefix("لقب ") {
+        if !allowed(&actor, "can_promote_members") {
+            return denied();
+        }
+        if rid <= 0 || arg.chars().count() > 16 {
+            return say("روی پیام مدیر ریپلای کنید. لقب حداکثر ۱۶ نویسه است.");
+        }
+        api.call(
+            "setChatAdministratorCustomTitle",
+            json!({"chat_id":c,"user_id":rid,"custom_title":arg}),
+        )?;
+        return done();
+    }
+    if let Some(arg) = cmd.strip_prefix("هایپر ") {
+        let Some((title, url)) = arg.split_once('=') else {
+            return say("هایپر عنوان=https://example.org");
+        };
+        if !url.starts_with("https://") || url.contains('"') {
+            return say("آدرس معتبر HTTPS وارد کنید.");
+        }
+        api.call("sendMessage",json!({"chat_id":c,"parse_mode":"HTML","text":format!(r#"<a href="{}">{}</a>"#,escape(url),escape(title))}))?;
+        return Ok(());
+    }
+
+    if let Some(number) = cmd
+        .strip_prefix("حذف ")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if !allowed(&actor, "can_delete_messages") {
+            return denied();
+        }
+        if !(1..=100).contains(&number) {
+            return say("تعداد حذف باید از ۱ تا ۱۰۰ باشد.");
+        }
+        let topic = id(&m["message_thread_id"]);
+        let ids: Vec<i64> = g
+            .recent
+            .iter()
+            .rev()
+            .filter(|(i, t, d)| *t == topic && *i < mid && time - *d < 172800)
+            .take(number)
+            .map(|x| x.0)
+            .collect();
+        if ids.is_empty() {
+            return say("پیام قابل حذف در حافظه اخیر این گفتگو نیست.");
+        }
+        api.call("deleteMessages", json!({"chat_id":c,"message_ids":ids}))?;
+        g.recent.retain(|(i, _, _)| !ids.contains(i));
+        return say(&format!("درخواست حذف {} پیام پذیرفته شد.", ids.len()));
+    }
+    let (verb, body) = cmd.split_once(' ').unwrap_or((cmd, ""));
+    if matches!(verb, "بگو" | "بگوو" | "تکرار" | "کپی" | "say") {
+        if !echo && !can("can_delete_messages") {
+            return denied();
+        }
+        let body = if echo && !text.starts_with('@') {
+            s(&m["text"])
+                .trim()
+                .split_once(char::is_whitespace)
+                .map(|(_, v)| v.trim())
+                .unwrap_or(body)
+        } else {
+            body
+        };
+        let (times, body) = if verb == "تکرار" {
+            match body.split_once(' ') {
+                Some((n, b)) if matches!(n.parse::<usize>(), Ok(1..=5)) => {
+                    (n.parse::<usize>().unwrap(), b)
+                }
+                _ => return say("مثال • تکرار ۲ سلام (حداکثر ۵ بار)"),
+            }
+        } else {
+            (1, body)
+        };
+        let mut p = json!({"chat_id":c});
+        if m["is_topic_message"] == true {
+            p["message_thread_id"] = m["message_thread_id"].clone()
+        }
+        if body.trim().is_empty() {
+            if rmid <= 0 {
+                return say("متن بنویسید یا روی پیام یا رسانه ریپلای کنید.");
+            }
+            p["from_chat_id"] = json!(c);
+            p["message_id"] = json!(rmid);
+            api.call("copyMessage", p)?;
+        } else {
+            p["text"] = json!(vec![body; times].join("\n"));
+            if rmid > 0 {
+                p["reply_parameters"] = json!({"message_id":rmid})
+            }
+            api.call("sendMessage", p)?;
+        }
+        if verb == "بگوو" {
+            api.delete(c, mid)?
+        }
+        return Ok(());
+    }
+
     if matches!(cmd, "سنجاق" | "حذف سنجاق" | "pin" | "unpin") {
         if !allowed(&actor, "can_pin_messages") {
             return denied();
@@ -649,6 +1376,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         ("حذف بن", "unban"),
         ("حذف سکوت", "unmute"),
         ("حذف اخطار", "clear"),
+        ("کسر", "subtract"),
         ("تنظیم مدیر", "mod"),
         ("حذف مدیر", "demod"),
         ("تنظیم ویژه", "vip"),
@@ -712,6 +1440,14 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         }
         let mut p = json!({"chat_id":c,"user_id":target});
         match op {
+            "subtract" => {
+                if let Some(n) = g.warn.get_mut(&target) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        g.warn.remove(&target);
+                    }
+                }
+            }
             "clear" => {
                 g.warn.remove(&target);
             }
@@ -821,9 +1557,16 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 else {
                     continue;
                 };
+                let arg = if matches!(k, "قفل" | "lock" | "باز کردن" | "بازکردن" | "unlock")
+                {
+                    lock_name(arg)
+                } else {
+                    arg
+                };
                 let n = arg.parse::<u32>().unwrap_or_default();
                 match k {
                     "تنظیم خوشامد" => {
+                        g.media = None;
                         g.welcome = arg.into();
                         g.greet = true
                     }
@@ -972,7 +1715,7 @@ mod tests {
             self.0.borrow_mut().push((k.into(), v));
             if k == "getChatAdministrators" {
                 return Ok(
-                    json!([{"status":"creator","user":{"first_name":"Sara","username":"sara"}},{"status":"administrator","is_anonymous":true,"user":{"first_name":"Hidden"}}]),
+                    json!([{"status":"creator","user":{"first_name":"Sara","username":"sara","id":1}},{"status":"administrator","user":{"id":2,"first_name":"A&B"}},{"status":"administrator","user":{"id":9,"is_bot":true}},{"status":"administrator","is_anonymous":true,"user":{"id":8,"first_name":"Hidden"}}]),
                 );
             }
             if k == "getChatMember" {
@@ -1137,5 +1880,113 @@ mod tests {
                 .count(),
             2
         );
+    }
+    #[test]
+    fn single_report_and_cooldown() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        a.run(&mut g, 3, "گزارش <سلام>", 4);
+        a.run(&mut g, 5, "گزارش", 4);
+        let calls = a.0.borrow();
+        let replies: Vec<_> = calls.iter().filter(|(k, _)| k == "sendMessage").collect();
+        assert_eq!(replies.len(), 1);
+        let p = &replies[0].1;
+        let t = s(&p["text"]);
+        assert!(
+            t.contains("id=1")
+                && t.contains("id=2")
+                && t.contains("A&amp;B")
+                && t.contains("&lt;سلام&gt;")
+        );
+        assert!(!t.contains("Hidden") && !t.contains("id=9"));
+        assert_eq!(p["reply_parameters"]["message_id"], 7);
+        assert_eq!(
+            p["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            "resolve"
+        );
+    }
+    #[test]
+    fn report_without_reply_in_topic() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        handle(&a,99,"dg",&mut g,&mut Flood::default(),&json!({"message":{"chat":{"id":-1},"from":{"id":4},"message_id":55,"is_topic_message":true,"message_thread_id":11,"text":"/report@dg تست"}})).unwrap();
+        let calls = a.0.borrow();
+        let p = &calls.last().unwrap().1;
+        assert_eq!(p["message_thread_id"], 11);
+        assert_eq!(p["reply_parameters"]["message_id"], 55)
+    }
+    #[test]
+    fn only_admin_resolves() {
+        for u in [2, 3] {
+            let a = Mock::default();
+            handle(&a,99,"dg",&mut Group::default(),&mut Flood::default(),&json!({"callback_query":{"from":{"id":u},"message":{"chat":{"id":-1},"message_id":9},"data":"resolve"}})).unwrap();
+            assert_eq!(a.has("editMessageText"), u == 2)
+        }
+    }
+    #[test]
+    fn vip_echo_without_mod_rights() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        g.vip.insert(3);
+        a.run(&mut g, 3, "بگوو سلام ۱۲", 4);
+        a.run(&mut g, 3, "بن", 4);
+        a.run(&mut g, 3, "قفل لینک", 0);
+        assert!(a.has("deleteMessage"));
+        assert!(!a.has("banChatMember"));
+        assert!(g.locks.is_empty());
+        let calls = a.0.borrow();
+        let p = &calls.iter().find(|(k, _)| k == "sendMessage").unwrap().1;
+        assert_eq!(p["text"], "سلام ۱۲");
+        assert_eq!(p["reply_parameters"]["message_id"], 7);
+    }
+    #[test]
+    fn echo_plain_and_unauthorized() {
+        for u in [1, 2, 3, 4] {
+            let mut g = Group::default();
+            g.mods.insert(4);
+            let a = Mock::default();
+            handle(&a,99,"dg",&mut g,&mut Flood::default(),&json!({"message":{"chat":{"id":-1},"from":{"id":u},"message_id":6,"text":"بگوو سلام"}})).unwrap();
+            assert_eq!(a.has("deleteMessage"), u != 3);
+            assert_eq!(a.has("sendMessage"), u != 3);
+            assert!(
+                a.0.borrow()
+                    .iter()
+                    .all(|(_, p)| p["reply_parameters"].is_null())
+            )
+        }
+    }
+    #[test]
+    fn alias_locks_and_warnings() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        a.run(&mut g, 1, "قفل موزیک", 0);
+        assert!(g.blocked(&json!({"audio":{}}), "", now()));
+        a.run(&mut g, 1, "بازکردن موزیک", 0);
+        assert!(g.locks.is_empty());
+        g.warn.insert(4, 2);
+        a.run(&mut g, 1, "کسر اخطار", 4);
+        assert_eq!(g.warn[&4], 1);
+        a.run(&mut g, 1, "افزودن ویژه", 4);
+        assert!(g.vip.contains(&4));
+    }
+    #[test]
+    fn welcome_media_and_tags() {
+        let a = Mock::default();
+        let mut g: Group = serde_json::from_str(r#"{"greet":true}"#).unwrap();
+        handle(&a,99,"dg",&mut g,&mut Flood::default(),&json!({"message":{"chat":{"id":-1},"from":{"id":1},"text":"تنظیم خوشامد","reply_to_message":{"message_id":5,"photo":[{"file_id":"pic"}],"caption":"FIRST_NAME USERID"}}})).unwrap();
+        handle(&a,99,"dg",&mut g,&mut Flood::default(),&json!({"message":{"chat":{"id":-1},"from":{"id":3},"new_chat_members":[{"id":3,"first_name":"Maryam"}]}})).unwrap();
+        assert!(a.has("sendPhoto"));
+        assert_eq!(a.0.borrow().last().unwrap().1["caption"], "Maryam 3");
+    }
+    #[test]
+    fn delete_respects_topic_and_age() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        g.recent
+            .extend([(1, 0, now()), (2, 9, now()), (3, 0, now() - 172801)]);
+        a.run(&mut g, 1, "حذف ۱۰۰", 0);
+        let calls = a.0.borrow();
+        let p = &calls.iter().find(|(k, _)| k == "deleteMessages").unwrap().1;
+        assert_eq!(p["message_ids"], json!([1]));
     }
 }
