@@ -241,7 +241,135 @@ impl Flood {
         false
     }
 }
+fn transcode(input: Vec<u8>, sticker: bool) -> Res<Vec<u8>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let codec = if input.starts_with(&[0xff, 0xd8, 0xff]) {
+        "mjpeg"
+    } else if input.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if input.starts_with(b"RIFF") && input.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else {
+        return Err("فایل باید عکس JPEG، PNG یا WebP ثابت باشد.");
+    };
+    let mut cmd = Command::new("timeout");
+    cmd.args([
+        "-k",
+        "1",
+        "8",
+        "ffmpeg",
+        "-v",
+        "error",
+        "-nostdin",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-max_pixels",
+        "20000000",
+        "-f",
+        "image2pipe",
+        "-c:v",
+        codec,
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-threads",
+        "1",
+    ]);
+    if sticker {
+        cmd.args(["-vf","scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0","-c:v","libwebp","-quality","85","-f","image2pipe","pipe:1"]);
+    } else {
+        cmd.args(["-vf","format=rgba,split[fg][bg];[bg]drawbox=color=white@1:t=fill:replace=1[white];[white][fg]overlay=format=auto,format=yuvj420p","-c:v","mjpeg","-q:v","2","-f","image2pipe","pipe:1"]);
+    }
+    let error = "تبدیل انجام نشد. فایل یا نصب FFmpeg را بررسی کنید.";
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| error)?;
+    let mut pipe = child.stdin.take().ok_or(error)?;
+    let writer = thread::spawn(move || pipe.write_all(&input));
+    let result = child.wait_with_output().map_err(|_| error)?;
+    if !result.status.success() || result.stdout.is_empty() || !matches!(writer.join(), Ok(Ok(())))
+    {
+        return Err(error);
+    }
+    if sticker && result.stdout.len() > 512 * 1024 {
+        return Err("حجم استیکر بیش از حد مجاز است. عکس ساده‌تری بفرستید.");
+    }
+    Ok(result.stdout)
+}
+fn conversion(api: &impl Api, m: &V, cmd: &str) -> Option<Res<()>> {
+    if let Some(result) = pack_command(api, m, cmd) {
+        return Some(result);
+    }
+    let target = match cmd {
+        "استیکر"
+        | "استیکر کن"
+        | "استیکرش کن"
+        | "تبدیل به استیکر"
+        | "عکس به استیکر"
+        | "تبدیل عکس به استیکر"
+        | "sticker"
+        | "tosticker" => Some(true),
+        "عکس"
+        | "عکس کن"
+        | "عکسش کن"
+        | "تبدیل به عکس"
+        | "استیکر به عکس"
+        | "تبدیل استیکر به عکس"
+        | "photo"
+        | "tophoto" => Some(false),
+        "تبدیل" | "تبدیل کن" => None,
+        _ => return None,
+    };
+    let c = id(&m["chat"]["id"]);
+    let media = if m["reply_to_message"].is_object() {
+        &m["reply_to_message"]
+    } else {
+        m
+    };
+    let st = &media["sticker"];
+    if st["is_animated"] == true || st["is_video"] == true {
+        return Some(api.say(c, "فقط استیکر ثابت قابل تبدیل است."));
+    }
+    let to_sticker = target.unwrap_or(!st.is_object());
+    let src = if to_sticker {
+        media["photo"]
+            .as_array()
+            .and_then(|v| v.last())
+            .unwrap_or(&media["document"])
+    } else {
+        st
+    };
+    let file = s(&src["file_id"]);
+    if file.is_empty() {
+        return Some(api.say(
+            c,
+            if to_sticker {
+                "روی عکس ریپلای کن و بنویس «استیکر»."
+            } else {
+                "روی استیکر ثابت ریپلای کن و بنویس «عکس»."
+            },
+        ));
+    }
+    if id(&src["file_size"]) > 8 * 1024 * 1024 {
+        return Some(api.say(c, "حداکثر حجم ورودی ۸ مگابایت است."));
+    }
+    Some(
+        api.convert(m, file, to_sticker)
+            .or_else(|err| api.say(c, err)),
+    )
+}
+
 trait Api {
+    fn convert(&self, m: &V, file: &str, sticker: bool) -> Res<()>;
     fn call(&self, method: &str, data: V) -> Res<V>;
     fn member(&self, c: i64, u: i64) -> Res<V> {
         self.call("getChatMember", json!({"chat_id":c,"user_id":u}))
@@ -255,8 +383,164 @@ trait Api {
         Ok(())
     }
 }
-struct Telegram(ureq::Agent, String);
+fn pack_path(user: i64) -> String {
+    format!("stickers-{user}.txt")
+}
+fn add_personal(api: &impl Api, owner: &V, username: &str, file: &V, path: &str) -> Res<String> {
+    use std::io::Read;
+    let u = id(&owner["id"]);
+    if u <= 0 || username.is_empty() {
+        return Err("حساب معتبر نیست.");
+    }
+    let item = json!({"sticker":file["file_id"],"format":"static","emoji_list":["🙂"]});
+    let previous = fs::read_to_string(path).unwrap_or_default();
+    if !previous.is_empty() {
+        let added = api.call(
+            "addStickerToSet",
+            json!({"user_id":u,"name":previous,"sticker":item}),
+        );
+        if added.is_ok() {
+            return Ok(previous);
+        }
+        let set = api.call("getStickerSet", json!({"name":previous}))?;
+        if set["stickers"].as_array().map_or(0, Vec::len) < 120 {
+            return Err("افزودن استیکر ممکن نشد.");
+        }
+    }
+    let err = "ذخیره پک شخصی ممکن نشد.";
+    let mut bytes = [0u8; 8];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| err)?;
+    let name = format!("dg{:016x}_by_{}", u64::from_be_bytes(bytes), username);
+    let first = s(&owner["first_name"]).chars().take(30).collect::<String>();
+    api.call("createNewStickerSet",json!({"user_id":u,"name":name,"title":format!("🎨 {first} • DigiGuard"),"stickers":[item]}))?;
+    save(path, name.as_bytes()).map_err(|_| err)?;
+    Ok(name)
+}
+fn pack_command(api: &impl Api, m: &V, cmd: &str) -> Option<Res<()>> {
+    if !matches!(cmd, "پک من" | "پک استیکر من" | "mypack") {
+        return None;
+    }
+    let c = id(&m["chat"]["id"]);
+    let name = fs::read_to_string(pack_path(id(&m["from"]["id"]))).unwrap_or_default();
+    Some(if name.is_empty() {
+        api.say(
+            c,
+            "روی عکس ریپلای کن و بنویس «عکس به استیکر» تا پک خودت ساخته بشه.",
+        )
+    } else {
+        api.say(c, &format!("https://t.me/addstickers/{name}"))
+    })
+}
+
+struct Telegram(ureq::Agent, String, String);
+impl Telegram {
+    fn convert(&self, m: &V, file: &str, sticker: bool) -> Res<()> {
+        use std::io::Read;
+        let info = self.call("getFile", json!({"file_id":file}))?;
+        let path = info["file_path"].as_str().ok_or("فایل در دسترس نیست.")?;
+        let err = "دریافت فایل از تلگرام انجام نشد.";
+        let mut input = Vec::new();
+        self.0
+            .get(&format!(
+                "https://api.telegram.org/file/bot{}/{path}",
+                self.1
+            ))
+            .timeout(Duration::from_secs(12))
+            .call()
+            .map_err(|_| err)?
+            .into_reader()
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut input)
+            .map_err(|_| err)?;
+        if input.len() > 8 * 1024 * 1024 {
+            return Err("حجم فایل بیشتر از ۸ مگابایت است.");
+        }
+        let data = transcode(input, sticker)?;
+        let mut fields = vec![
+            ("chat_id", m["chat"]["id"].to_string()),
+            (
+                "reply_parameters",
+                json!({"message_id":m["message_id"],"allow_sending_without_reply":true})
+                    .to_string(),
+            ),
+        ];
+        if m["is_topic_message"] == true {
+            fields.push(("message_thread_id", m["message_thread_id"].to_string()))
+        }
+        if !sticker {
+            return self.upload("sendPhoto", fields, &data).map(|_| ());
+        }
+        let user = &m["from"];
+        let uid = id(&user["id"]);
+        let pack=self.upload("uploadStickerFile",vec![("user_id",uid.to_string()),("sticker_format","static".into())],&data)
+            .and_then(|file|{
+                let name=add_personal(self,user,&self.2,&file,&pack_path(uid))?;
+                let set=self.call("getStickerSet",json!({"name":name})).ok();
+                let selected=set.as_ref().and_then(|v|v["stickers"].as_array()).and_then(|items|items.iter().find(|item|item["file_unique_id"]==file["file_unique_id"]));
+                if let Some(item)=selected{
+                    let mut p=json!({"chat_id":m["chat"]["id"],"sticker":item["file_id"],"reply_parameters":{"message_id":m["message_id"],"allow_sending_without_reply":true},"reply_markup":{"inline_keyboard":[[{"text":"🎨 مشاهده پک","url":format!("https://t.me/addstickers/{name}")}]]}});
+                    if m["is_topic_message"]==true{p["message_thread_id"]=m["message_thread_id"].clone()}
+                    if self.call("sendSticker",p).is_ok(){return Ok(None)}
+                }
+                Ok(Some(name))
+            });
+        match pack {
+            Ok(None) => Ok(()),
+            Ok(Some(name)) => {
+                fields.push(("reply_markup",json!({"inline_keyboard":[[{"text":"🎨 مشاهده پک","url":format!("https://t.me/addstickers/{name}")}]]}).to_string()));
+                self.upload("sendSticker", fields, &data).map(|_| ())
+            }
+            Err(_) => {
+                self.upload("sendSticker", fields, &data)?;
+                self.say(id(&m["chat"]["id"]),"استیکر آماده شد، اما ذخیره در پک تأیید نشد. در خصوصی ربات /start بزن و دوباره امتحان کن.")
+            }
+        }
+    }
+    fn upload(&self, method: &str, fields: Vec<(&str, String)>, data: &[u8]) -> Res<V> {
+        let (key, ext, mime) = if method == "sendPhoto" {
+            ("photo", "jpg", "image/jpeg")
+        } else {
+            ("sticker", "webp", "image/webp")
+        };
+        let boundary = format!("DigiGuard{}{}", now(), data.len());
+        let mut body = Vec::new();
+        for (k, v) in fields {
+            body.extend(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"; filename=\"converted.{ext}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+        body.extend(data);
+        body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let err = "ارسال فایل تبدیل‌شده ناموفق بود. مجوز ارسال رسانه و استیکر را بررسی کنید.";
+        let reply: V = self
+            .0
+            .post(&format!("https://api.telegram.org/bot{}/{method}", self.1))
+            .timeout(Duration::from_secs(15))
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send_bytes(&body)
+            .map_err(|_| err)?
+            .into_json()
+            .map_err(|_| err)?;
+        if reply["ok"] == true {
+            Ok(reply["result"].clone())
+        } else {
+            Err(err)
+        }
+    }
+}
 impl Api for Telegram {
+    fn convert(&self, m: &V, file: &str, sticker: bool) -> Res<()> {
+        Telegram::convert(self, m, file, sticker)
+    }
     fn call(&self, method: &str, data: V) -> Res<V> {
         let r = self
             .0
@@ -583,6 +867,9 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         if edit || click {
             return Ok(());
         }
+        if let Some(result) = conversion(api, m, cmd) {
+            return result;
+        }
         if u == OWNER && c == u {
             if matches!(cmd, "panel" | "پنل" | "stats") {
                 let n = fs::read_dir(".")
@@ -860,6 +1147,9 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         g.last.insert(u, time);
     }
     *g.activity.entry(u).or_default() += 1;
+    if let Some(result) = conversion(api, m, query) {
+        return result;
+    }
     if query == "آمار من" || query == "آمار کاربر" {
         let x = if rid > 0 { rid } else { u };
         return say(&format!(
@@ -1627,13 +1917,18 @@ fn save(path: &str, data: &[u8]) -> std::io::Result<()> {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = env::var("BOT_TOKEN")?;
-    let api = Telegram(ureq::AgentBuilder::new().redirects(0).build(), token);
+    let mut api = Telegram(
+        ureq::AgentBuilder::new().redirects(0).build(),
+        token,
+        String::new(),
+    );
     let me = api.call("getMe", json!({}))?;
     let bot = id(&me["id"]);
     let name = s(&me["username"]);
     if bot <= 0 {
         return Err("invalid bot".into());
     }
+    api.2 = name.to_string();
     println!("@{name}");
     if env::args().any(|a| a == "--check") {
         return Ok(());
@@ -1710,6 +2005,13 @@ mod tests {
     #[derive(Default)]
     struct Mock(RefCell<Vec<(String, V)>>);
     impl Api for Mock {
+        fn convert(&self, _: &V, file: &str, sticker: bool) -> Res<()> {
+            self.call(
+                if sticker { "sendSticker" } else { "sendPhoto" },
+                json!({"file":file}),
+            )
+            .map(|_| ())
+        }
         fn call(&self, k: &str, v: V) -> Res<V> {
             let x = id(&v["user_id"]);
             self.0.borrow_mut().push((k.into(), v));
@@ -1988,5 +2290,90 @@ mod tests {
         let calls = a.0.borrow();
         let p = &calls.iter().find(|(k, _)| k == "deleteMessages").unwrap().1;
         assert_eq!(p["message_ids"], json!([1]));
+    }
+    #[test]
+    fn static_image_roundtrip() {
+        let photo = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=320x160",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap()
+            .stdout;
+        let webp = transcode(photo, true).unwrap();
+        assert_eq!(&webp[8..12], b"WEBP");
+        let jpg = transcode(webp, false).unwrap();
+        assert!(jpg.starts_with(&[255, 216, 255]));
+        assert!(transcode(vec![1, 2, 3], true).is_err());
+    }
+    #[test]
+    fn reply_media_commands() {
+        for (cmd, media, want) in [
+            (
+                "تبدیل",
+                json!({"photo":[{"file_id":"small"},{"file_id":"big"}]}),
+                "sendSticker",
+            ),
+            (
+                "استیکر به عکس",
+                json!({"sticker":{"file_id":"id"}}),
+                "sendPhoto",
+            ),
+            (
+                "عکس به استیکر",
+                json!({"document":{"file_id":"png"}}),
+                "sendSticker",
+            ),
+            (
+                "عکس",
+                json!({"sticker":{"file_id":"id","is_video":true}}),
+                "sendMessage",
+            ),
+        ] {
+            let a = Mock::default();
+            handle(&a,99,"dg",&mut Group::default(),&mut Flood::default(),&json!({"message":{"chat":{"id":-1},"from":{"id":5},"text":cmd,"reply_to_message":media}})).unwrap();
+            assert!(a.has(want));
+        }
+    }
+    #[test]
+    fn pack_per_sender_and_restart() {
+        let a = Mock::default();
+        let dir = std::env::temp_dir().join(format!("digiguard-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let put = |id: i64, api: &Mock| {
+            add_personal(
+                api,
+                &json!({"id":id,"first_name":"Alex"}),
+                "test_bot",
+                &json!({"file_id":"example"}),
+                dir.join(pack_path(id)).to_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let one = put(55, &a);
+        let two = put(56, &a);
+        assert_ne!(one, two);
+        assert!(one.ends_with("_by_test_bot"));
+        let b = Mock::default();
+        assert_eq!(put(55, &b), one);
+        assert!(b.has("addStickerToSet"));
+        assert!(!b.has("createNewStickerSet"));
+        assert_eq!(b.0.borrow()[0].1["user_id"], 55);
+        assert_eq!(a.0.borrow()[1].1["user_id"], 56);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
