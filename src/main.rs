@@ -95,7 +95,10 @@ struct Group {
     banned: Set<i64>,
     muted: Map<i64, i64>,
     welcome: String,
+    #[serde(default = "default_welcome_enabled")]
     greet: bool,
+    #[serde(skip)]
+    last_join: Option<(i64, &'static str)>,
     reports_off: bool,
     vip_delegate_grantor: Option<i64>,
     media: Option<(String, String, String)>,
@@ -562,6 +565,21 @@ impl Api for Telegram {
         };
         let mut v: V = response.into_json().map_err(|_| "پاسخ نامعتبر")?;
         if v["ok"] != true {
+            if method == "sendMessage" {
+                let desc = s(&v["description"]);
+                let reason = if desc.contains("parse entities") {
+                    "invalid formatting"
+                } else if desc.contains("not enough rights")
+                    || desc.contains("CHAT_WRITE_FORBIDDEN")
+                {
+                    "missing send permission"
+                } else if desc.contains("TOPIC_CLOSED") {
+                    "topic closed"
+                } else {
+                    "request rejected"
+                };
+                eprintln!("sendMessage: {reason}");
+            }
             if let Some(n) = v["parameters"]["retry_after"].as_u64() {
                 thread::sleep(Duration::from_secs(n.min(60)))
             }
@@ -1073,6 +1091,84 @@ fn welcome_text(w: &str, g: &Group, m: &V, member: &V, name: &str, time: i64) ->
     out
 }
 
+fn default_welcome_enabled() -> bool {
+    true
+}
+fn send_welcome(
+    api: &impl Api,
+    g: &Group,
+    m: &V,
+    member: &V,
+    name: &str,
+    time: i64,
+) -> Res<&'static str> {
+    let c = id(&m["chat"]["id"]);
+    let x = id(&member["id"]);
+    let first = s(&member["first_name"]);
+    let title = s(&m["chat"]["title"]);
+    let icon = if (x + time) % 2 == 0 {
+        "🌷"
+    } else {
+        "❤️"
+    };
+    let when = tehran_date(time);
+    let standard = format!("سلام {first} عزیز\nبه گروه {title} خوش آمدی {icon}\n\n{when}");
+    let text = if g.welcome.trim().is_empty() {
+        standard.clone()
+    } else {
+        welcome_text(&g.welcome, g, m, member, name, time)
+    };
+    if let Some((method, param, file)) = &g.media {
+        let mut p = json!({"chat_id":c});
+        p[param.as_str()] = json!(file);
+        if param != "sticker" {
+            p["caption"] = json!(text.chars().take(1000).collect::<String>())
+        }
+        if api.call(method, p).is_ok() {
+            return Ok("رسانه ارسال شد");
+        }
+    } else if g.welcome.trim().is_empty() {
+        let html = format!(
+            "سلام {} عزیز\nبه گروه <b>{}</b> خوش آمدی {icon}\n\n{when}",
+            mention_label(member, x),
+            escape(title)
+        );
+        if api
+            .call(
+                "sendMessage",
+                json!({"chat_id":c,"parse_mode":"HTML","text":html}),
+            )
+            .is_ok()
+        {
+            return Ok("خوشامد ارسال شد");
+        }
+    } else if !text.trim().is_empty() && api.say(c, &text).is_ok() {
+        return Ok("متن سفارشی ارسال شد");
+    }
+    let fallback = if g.media.is_some() && !text.trim().is_empty() {
+        &text
+    } else {
+        &standard
+    };
+    api.say(c, fallback)?;
+    Ok("متن ساده جایگزین شد")
+}
+fn welcome_status(api: &impl Api, g: &Group, c: i64, bot: i64) -> String {
+    let access = match api.member(c, bot) {
+        Ok(ref me) if admin(me) => "ربات ادمین است ✅",
+        Ok(_) => "⚠️ ربات را ادمین کن تا رویداد عضویت را دریافت کند.",
+        Err(_) => "بررسی دسترسی ربات ناموفق بود.",
+    };
+    let last = match g.last_join {
+        None => "از شروع سرویس ورودی ثبت نشده".to_string(),
+        Some((at, result)) => format!("{} ثانیه پیش • {result}", (now() - at).max(0)),
+    };
+    format!(
+        "🌷 خوشامد {} است\n{access}\nآخرین ورود عضو • {last}",
+        state(g.greet)
+    )
+}
+
 fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up: &V) -> Res<()> {
     let me = &up["my_chat_member"];
     if me.is_object() {
@@ -1234,41 +1330,28 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             if member["is_bot"] == true || g.joins.contains_key(&x) {
                 continue;
             }
-            g.joins.insert(x, time);
-            if g.greet && g.welcome.is_empty() && g.media.is_none() {
-                let icon = if (x + time) % 2 == 0 {
-                    "🌷"
-                } else {
-                    "❤️"
-                };
-                let greeting = format!(
-                    "سلام {} عزیز\nبه گروه <b>{}</b> خوش آمدی {icon}\n\n{}",
-                    mention_label(member, x),
-                    escape(s(&m["chat"]["title"])),
-                    tehran_date(time)
-                );
-                respond(api, m, &greeting, vec![], false, true)?;
-            } else if g.greet {
-                let w = if g.welcome.is_empty() {
-                    "سلام firstname جان 🌹\nبه «groupname» خوش اومدی!"
-                } else {
-                    &g.welcome
-                };
-                let greeting = welcome_text(w, g, m, member, name, time);
-                if let Some((method, param, file)) = &g.media {
-                    let mut p = json!({"chat_id":c});
-                    p[param.as_str()] = json!(file);
-                    if param != "sticker" {
-                        p["caption"] = json!(greeting.chars().take(1000).collect::<String>())
+            if g.greet {
+                match send_welcome(api, g, m, member, name, time) {
+                    Ok(result) => {
+                        g.joins.insert(x, time);
+                        g.last_join = Some((time, result));
                     }
-                    if api.call(method, p).is_err() {
-                        say(&greeting)?
+                    Err(err) => {
+                        g.last_join = Some((time, err));
+                        eprintln!(
+                            "welcome failed chat={c} source={} {err}",
+                            if mid > 0 { "message" } else { "chat_member" }
+                        );
                     }
-                } else {
-                    say(&greeting)?
                 }
+            } else {
+                g.last_join = Some((time, "خوشامد خاموش بود"));
+                g.joins.insert(x, time);
             }
-            if g.captcha && !g.protected(x) {
+            if g.captcha
+                && !g.protected(x)
+                && !g.pending.get(&x).is_some_and(|(_, until)| *until > time)
+            {
                 let a = (x + time) % 8 + 1;
                 let b = (mid + time) % 9 + 1;
                 let ans = a + b;
@@ -1387,12 +1470,6 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         .filter(|(a, _)| a.eq_ignore_ascii_case(&mention))
         .map_or(compact.as_str(), |(_, b)| b);
     let query = query.trim_end_matches(['؟', '?', '!', '،']).trim_end();
-    if matches!(query, "خوش آمد روشن" | "خوشامدگویی روشن") {
-        cmd = "خوشامد روشن";
-    }
-    if matches!(query, "خوش آمد خاموش" | "خوشامدگویی خاموش") {
-        cmd = "خوشامد خاموش";
-    }
     if query == "وضعیت مدیریت ویژه" {
         return say(&if g.vip_delegate_grantor.is_some() {
             format!("مدیریت ویژه برای حساب {OWNER} فعال است. فقط سازنده می‌تواند آن را لغو کند.")
@@ -1655,12 +1732,44 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         }
         return respond(api, m, &chunk, vec![], false, true);
     }
-    if matches!(query, "وضعیت خوشامد" | "خوشامد") {
-        return say(if g.greet {
-            "خوشامد روشن است ✅"
-        } else {
-            "خوشامد خاموش است. مدیر گروه «خوشامد روشن» بفرستد."
-        });
+    if matches!(
+        query,
+        "وضعیت خوشامد" | "وضعیت خوش آمد" | "خوشامد" | "welcomestatus"
+    ) {
+        return say(&welcome_status(api, g, c, bot));
+    }
+    if matches!(
+        query,
+        "welcome"
+            | "welcome on"
+            | "فعال سازی خوشامد"
+            | "تست خوشامد"
+            | "تست خوش آمد"
+            | "welcometest"
+            | "خوشامد روشن"
+            | "خوشامد خاموش"
+            | "خوش آمد روشن"
+            | "خوش آمد خاموش"
+            | "خوشامدگویی روشن"
+            | "خوشامدگویی خاموش"
+            | "خوش آمدگویی روشن"
+            | "خوش آمدگویی خاموش"
+            | "welcome off"
+    ) {
+        let actor = api.member(c, u)?;
+        if !(allowed(&actor, "can_delete_messages") || (g.mods.contains(&u) && present(&actor))) {
+            return say("فقط سازنده یا مدیر دارای مجوز حذف پیام می‌تواند خوشامد را تنظیم کند.");
+        }
+        if query.starts_with("تست") || query == "welcometest" || query == "welcome" {
+            if query == "welcome" {
+                g.greet = true;
+            }
+            let status = welcome_status(api, g, c, bot);
+            let result = send_welcome(api, g, m, &m["from"], name, time).unwrap_or_else(|err| err);
+            return say(&format!("{status}\nآزمایش ارسال • {result}"));
+        }
+        g.greet = !(query.ends_with("خاموش") || query == "welcome off");
+        return say(&format!("🌷 خوشامدگویی {} شد.", state(g.greet)));
     }
     match cmd {
         "start" | "help" | "راهنما" => return menu(api, m, g, "help", false),
@@ -2316,14 +2425,6 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         "پاکسازی لیست فیلتر" => g.filters.clear(),
         "پاکسازی لیست اخطار" => g.warn.clear(),
         "حذف قفل خودکار" => g.night = None,
-        "خوشامد روشن" | "خوشامد خاموش" => {
-            let on = cmd.ends_with("روشن");
-            if g.greet == on {
-                return say(&format!("خوشامدگویی از قبل {} بود.", state(on)));
-            }
-            g.greet = on;
-            return say(&format!("🌷 خوشامدگویی {} شد.", state(on)));
-        }
         "کپچا روشن" => g.captcha = true,
         "کپچا خاموش" => {
             g.captcha = false;
@@ -3085,5 +3186,57 @@ mod tests {
         assert!(g.mods.contains(&7) && !g.mods.contains(&8));
         api.run(&mut g, 1, "حذف ادمین ۷", 0);
         assert!(g.mods.is_empty());
+    }
+    #[test]
+    fn welcome_recovery_and_preview() {
+        let mut g: Group =
+            serde_json::from_str(r#"{"greet":false,"welcome":"سلام FIRST_NAME"}"#).unwrap();
+        let api = Mock::default();
+        api.run(&mut g, 3, "/welcome", 0);
+        assert!(!g.greet);
+        api.run(&mut g, 1, "/welcome@dg", 0);
+        assert!(g.greet && g.last_join.is_none() && g.joins.is_empty());
+        assert_eq!(g.welcome, "سلام FIRST_NAME");
+        assert!(serde_json::from_str::<Group>("{}").unwrap().greet);
+        let saved: Group = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        assert!(saved.greet);
+        api.run(&mut g, 1, "خوشامد خاموش", 0);
+        api.run(&mut g, 1, "تست خوشامد", 0);
+        assert!(!g.greet);
+    }
+    #[test]
+    fn failed_join_is_retried_and_batch_continues() {
+        struct FailFirst(RefCell<usize>);
+        impl Api for FailFirst {
+            fn convert(&self, _: &V, _: &str, _: bool) -> Res<()> {
+                unreachable!()
+            }
+            fn call(&self, k: &str, _: V) -> Res<V> {
+                assert_eq!(k, "sendMessage");
+                let mut n = self.0.borrow_mut();
+                *n += 1;
+                if *n <= 2 {
+                    Err("unavailable")
+                } else {
+                    Ok(json!(true))
+                }
+            }
+        }
+        let a = FailFirst(RefCell::new(0));
+        let mut g = Group {
+            greet: true,
+            ..Group::default()
+        };
+        let chat = json!({"id":-3,"type":"supergroup","title":"Test"});
+        let user = json!({"id":44,"first_name":"A&B"});
+        let service = json!({"message":{"chat":chat,"message_id":9,"new_chat_members":[user,{"id":45,"first_name":"Test"}]}});
+        let event = json!({"chat_member":{"chat":chat,"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member","user":user}}});
+        handle(&a, 99, "dg", &mut g, &mut Flood::default(), &service).unwrap();
+        assert!(!g.joins.contains_key(&44) && g.joins.contains_key(&45));
+        for _ in 0..2 {
+            handle(&a, 99, "dg", &mut g, &mut Flood::default(), &event).unwrap();
+        }
+        assert_eq!(*a.0.borrow(), 4);
+        assert!(g.joins.contains_key(&44));
     }
 }
