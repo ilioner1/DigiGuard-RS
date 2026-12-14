@@ -97,6 +97,7 @@ struct Group {
     welcome: String,
     greet: bool,
     reports_off: bool,
+    vip_delegate_grantor: Option<i64>,
     media: Option<(String, String, String)>,
     length: Option<(usize, usize)>,
     slow: i64,
@@ -773,23 +774,109 @@ fn menu(api: &impl Api, m: &V, g: &Group, page: &str, edit: bool) -> Res<()> {
     };
     respond(api, m, &title, rows, edit, false)
 }
-fn member_result(api: &impl Api, m: &V, target: i64, action: &str) -> Res<()> {
-    let name = s(&m["reply_to_message"]["from"]["first_name"]);
-    let label = if name.is_empty() {
+fn mention_label(user: &V, target: i64) -> String {
+    let first = s(&user["first_name"]).trim();
+    let label = if first.is_empty() {
         target.to_string()
     } else {
-        escape(name)
+        escape(first)
+    };
+    format!(r#"<a href="tg://user?id={target}">{label}</a>"#)
+}
+fn member_result(api: &impl Api, m: &V, target: i64, action: &str) -> Res<()> {
+    let from = &m["reply_to_message"]["from"];
+    let fetched;
+    let user = if id(&from["id"]) == target && !s(&from["first_name"]).is_empty() {
+        from
+    } else {
+        fetched = api.member(id(&m["chat"]["id"]), target).unwrap_or(V::Null);
+        &fetched["user"]
     };
     respond(
         api,
         m,
-        &format!(
-            "<a href=\"tg://user?id={target}\">{label}</a> 〔<code>{target}</code>〕\n{action}"
-        ),
+        &format!("› کاربر ( {} )\n\n›› {action}", mention_label(user, target)),
         vec![],
         false,
         true,
     )
+}
+fn duration_text(n: i64) -> String {
+    [
+        (n / 1440, "روز"),
+        (n % 1440 / 60, "ساعت"),
+        (n % 60, "دقیقه"),
+    ]
+    .iter()
+    .filter(|(v, _)| *v > 0)
+    .map(|(v, k)| format!("{v} {k}"))
+    .collect::<Vec<_>>()
+    .join(" و ")
+}
+fn fa_digits(t: String) -> String {
+    t.chars()
+        .map(|ch| {
+            if ch.is_ascii_digit() {
+                char::from_u32(0x06f0 + ch as u32 - 48).unwrap()
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+fn tehran_date(time: i64) -> String {
+    let local = time + 12600;
+    let days = local.div_euclid(86400);
+    let weekday = [
+        "پنجشنبه",
+        "جمعه",
+        "شنبه",
+        "یکشنبه",
+        "دوشنبه",
+        "سه‌شنبه",
+        "چهارشنبه",
+    ][days.rem_euclid(7) as usize];
+    // 1400-01-01 corresponds to 2021-03-21. Use the contemporary 33-year Jalali cycle.
+    let mut day = days - 18707;
+    let mut year = 1400 + 33 * day.div_euclid(12053);
+    day = day.rem_euclid(12053);
+    loop {
+        let len = if matches!(year % 33, 1 | 5 | 9 | 13 | 17 | 22 | 26 | 30) {
+            366
+        } else {
+            365
+        };
+        if day < len {
+            break;
+        }
+        day -= len;
+        year += 1;
+    }
+    let (month, d) = if day < 186 {
+        (day / 31, day % 31)
+    } else {
+        (6 + (day - 186) / 30, (day - 186) % 30)
+    };
+    let month = [
+        "فروردین",
+        "اردیبهشت",
+        "خرداد",
+        "تیر",
+        "مرداد",
+        "شهریور",
+        "مهر",
+        "آبان",
+        "آذر",
+        "دی",
+        "بهمن",
+        "اسفند",
+    ][month as usize];
+    fa_digits(format!(
+        "✅ ساعت: ( {:02}:{:02} )\n✅ تاریخ: ( {weekday} {} {month} {year} )",
+        local / 3600 % 24,
+        local / 60 % 60,
+        d + 1
+    ))
 }
 fn alias(input: &str) -> String {
     for (from, to) in [
@@ -871,24 +958,12 @@ fn report(api: &impl Api, g: &mut Group, m: &V, reason: &str, time: i64) -> Res<
         if x <= 0 || user["is_bot"] == true || row["is_anonymous"] == true || !seen.insert(x) {
             continue;
         }
-        let first = s(&user["first_name"])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let label = if first.is_empty() {
-            "مدیر".to_owned()
-        } else {
-            first.chars().take(14).collect()
-        };
-        tags.push(format!(
-            r#"<a href="tg://user?id={x}">{}</a>"#,
-            escape(&label)
-        ));
+        tags.push(format!(r#"<a href="tg://user?id={x}">{}</a>"#, '\u{2063}'));
     }
     if tags.is_empty() {
         return api.say(c, "ادمین غیرناشناس برای تگ پیدا نشد.");
     }
-    let mut body = format!("🚩 <b>گزارش برای مدیران</b>\n{}", tags.join(" · "));
+    let mut body = format!("گزارش شما برای مدیران گروه ارسال شد{}.", tags.concat());
     if !reason.is_empty() {
         body.push_str(&format!(
             "\nتوضیح کاربر: {}",
@@ -1121,6 +1196,9 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     }
     if let Some(left) = m["left_chat_member"]["id"].as_i64() {
         g.joins.remove(&left);
+        if left == OWNER || g.vip_delegate_grantor == Some(left) {
+            g.vip_delegate_grantor = None;
+        }
         g.mods.remove(&left);
         g.vip.remove(&left);
         g.pending.remove(&left);
@@ -1148,7 +1226,20 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 continue;
             }
             g.joins.insert(x, time);
-            if g.greet {
+            if g.greet && g.welcome.is_empty() && g.media.is_none() {
+                let icon = if (x + time) % 2 == 0 {
+                    "🌷"
+                } else {
+                    "❤️"
+                };
+                let greeting = format!(
+                    "سلام {} عزیز\nبه گروه <b>{}</b> خوش آمدی {icon}\n\n{}",
+                    mention_label(member, x),
+                    escape(s(&m["chat"]["title"])),
+                    tehran_date(time)
+                );
+                respond(api, m, &greeting, vec![], false, true)?;
+            } else if g.greet {
                 let w = if g.welcome.is_empty() {
                     "سلام firstname جان 🌹\nبه «groupname» خوش اومدی!"
                 } else {
@@ -1293,7 +1384,16 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     if matches!(query, "خوش آمد خاموش" | "خوشامدگویی خاموش") {
         cmd = "خوشامد خاموش";
     }
+    if query == "وضعیت مدیریت ویژه" {
+        return say(&if g.vip_delegate_grantor.is_some() {
+            format!("مدیریت ویژه برای حساب {OWNER} فعال است. فقط سازنده می‌تواند آن را لغو کند.")
+        } else {
+            "مدیریت ویژه برای حساب پشتیبان غیرفعال است.".into()
+        });
+    }
     let controls = [
+        "فعال کردن مدیریت ویژه",
+        "لغو مدیریت ویژه",
         "لینک موقت",
         "لینک یکبار مصرف",
         "آمار فعالان",
@@ -1461,14 +1561,16 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 | "دیجی آنی"
         )
     {
-        let first = s(&m["from"]["first_name"]);
-        let label = if first.is_empty() { "رفیق" } else { first };
         let variants = [
-            format!("جانم {label}؟ 👀"),
-            format!("هستم {label} جان 🙋🏻"),
-            format!("بله {label}؟ 🌹"),
+            "بگو گلم",
+            "ها",
+            "نمه",
+            "بگوشم",
+            "اینجام",
+            "صدام نکن",
+            "منی چاغیر",
         ];
-        return say(&variants[mid.unsigned_abs() as usize % variants.len()]);
+        return say(variants[(mid.unsigned_abs() ^ time as u64) as usize % variants.len()]);
     }
     if matches!(
         query,
@@ -1609,11 +1711,52 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
     let actor = api.member(c, u)?;
     let delegated = g.mods.contains(&u) && present(&actor);
     let creator = actor["status"] == "creator";
+    if matches!(cmd, "فعال کردن مدیریت ویژه" | "لغو مدیریت ویژه") {
+        if !creator {
+            return say("فقط سازندهٔ گروه می‌تواند این مجوز را تغییر دهد.");
+        }
+        if cmd == "لغو مدیریت ویژه" {
+            g.vip_delegate_grantor = None;
+            return say("مجوز مدیریت ویژه لغو شد.");
+        }
+        if rid != OWNER {
+            return say(&format!(
+                "برای فعال‌سازی فقط روی پیام حساب {OWNER} ریپلای کنید."
+            ));
+        }
+        if !present(&api.member(c, OWNER)?) {
+            return say("این حساب عضو گروه نیست.");
+        }
+        g.vip_delegate_grantor = Some(u);
+        return member_result(
+            api,
+            m,
+            OWNER,
+            "با تأیید سازنده فقط مجوز تنظیم و حذف کاربران ویژه را گرفت.",
+        );
+    }
+    let vip_cmd = ["تنظیم ویژه", "حذف ویژه"]
+        .iter()
+        .any(|v| cmd == *v || cmd.strip_prefix(v).is_some_and(|s| s.starts_with(' ')));
+    let mut vip_delegate = false;
+    if u == OWNER && vip_cmd && present(&actor) {
+        if let Some(grantor) = g.vip_delegate_grantor {
+            if api.member(c, grantor)?["status"] == "creator" {
+                vip_delegate = true
+            } else {
+                g.vip_delegate_grantor = None;
+            }
+        }
+    }
     let echo = matches!(
         cmd.split_once(' ').map_or(cmd, |(a, _)| a),
         "بگو" | "بگوو" | "say"
     );
-    if !admin(&actor) && !delegated && !(echo && g.vip.contains(&u) && present(&actor)) {
+    if !admin(&actor)
+        && !delegated
+        && !vip_delegate
+        && !(echo && g.vip.contains(&u) && present(&actor))
+    {
         return Ok(());
     }
     let can = |right: &str| delegated || allowed(&actor, right);
@@ -1993,12 +2136,27 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         } else {
             arg.parse().unwrap_or(0)
         };
+        if target == bot && op == "ban" {
+            return say("منو بن میکنی😐");
+        }
         if target <= 0 || target == bot || !reply["sender_chat"].is_null() {
             return say("روی پیام کاربر ریپلای کنید یا شناسه عددی بدهید.");
         }
         if matches!(op, "mod" | "demod" | "vip" | "unvip") {
-            if !creator {
+            if !creator && !(vip_delegate && matches!(op, "vip" | "unvip")) {
                 return denied();
+            }
+            if !creator && vip_delegate && target == u {
+                return denied();
+            }
+            if op == "vip" {
+                let member = api.member(c, target)?;
+                if member["status"] == "creator" {
+                    return member_result(api, m, target, "در حال حاضر <b>مالک</b> است!");
+                }
+                if !present(&member) {
+                    return say("کاربر عضو گروه نیست.");
+                }
             }
             match op {
                 "mod" => {
@@ -2024,7 +2182,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 match op {
                     "mod" => "به مدیرهای ربات اضافه شد ✅",
                     "demod" => "از مدیرهای ربات حذف شد.",
-                    "vip" => "عضو ویژه شد ⭐",
+                    "vip" => "به لیست کاربران ویژه اضافه شد.",
                     _ => "از فهرست ویژه حذف شد.",
                 },
             );
@@ -2032,10 +2190,17 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
         if !can("can_restrict_members") {
             return denied();
         }
-        if matches!(op, "ban" | "kick" | "mute" | "warn")
-            && (target == u || g.protected(target) || admin(&api.member(c, target)?))
-        {
-            return say("این عملیات برای این کاربر مجاز نیست.");
+        if matches!(op, "ban" | "kick" | "mute" | "warn") {
+            let member = api.member(c, target)?;
+            if member["status"] == "creator" {
+                return member_result(api, m, target, "در حال حاضر <b>مالک</b> است!");
+            }
+            if admin(&member) {
+                return member_result(api, m, target, "در حال حاضر <b>ادمین</b> است!");
+            }
+            if target == u || g.protected(target) {
+                return member_result(api, m, target, "این عملیات برای این کاربر مجاز نیست.");
+            }
         }
         let mut p = json!({"chat_id":c,"user_id":target});
         match op {
@@ -2105,9 +2270,12 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             _ => unreachable!(),
         }
         let action = match op {
-            "mute" if rid > 0 && !arg.is_empty() => format!("🔇 برای {arg} دقیقه ساکت شد."),
+            "mute" if rid > 0 && !arg.is_empty() => format!(
+                "به مدت [ <b>{}</b> ] سکوت شد !",
+                duration_text(arg.parse().unwrap_or_default())
+            ),
             "mute" => "🔇 در حالت سکوت قرار گرفت.".into(),
-            "unmute" => "🔊 از سکوت خارج شد.".into(),
+            "unmute" => "از حالت سکوت خارج شد.".into(),
             "kick" => "از گروه اخراج شد.".into(),
             "unban" => "رفع مسدودیت شد.".into(),
             "subtract" => format!(
@@ -2223,9 +2391,9 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     "تعداد اخطار" if (1..=10).contains(&n) => g.limit = n,
                     "قفل" | "lock" if LOCKS.contains(&arg) => {
                         return say(&format!(
-                            "🔒 {arg} {}",
+                            "• قفل {arg} {}",
                             if g.locks.insert(arg.into()) {
-                                "قفل شد."
+                                "با موفقیت فعال شد."
                             } else {
                                 "از قبل قفل بود."
                             }
@@ -2233,9 +2401,9 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                     }
                     "باز کردن" | "بازکردن" | "unlock" if LOCKS.contains(&arg) => {
                         return say(&format!(
-                            "🔓 {arg} {}",
+                            "• قفل {arg} {}",
                             if g.locks.remove(arg) {
-                                "باز شد."
+                                "با موفقیت غیرفعال شد."
                             } else {
                                 "از قبل باز بود."
                             }
@@ -2557,7 +2725,10 @@ mod tests {
         assert!(
             t.contains("id=1")
                 && t.contains("id=2")
-                && t.contains("A&amp;B")
+                && !t.contains("A&amp;B")
+                && !t.contains("Sara")
+                && t.matches('\u{2063}').count() == 2
+                && t.starts_with("گزارش شما برای مدیران گروه ارسال شد")
                 && t.contains("&lt;سلام&gt;")
         );
         assert!(!t.contains("Hidden") && !t.contains("id=9"));
@@ -2753,7 +2924,18 @@ mod tests {
         let p = &calls.last().unwrap().1;
         assert_eq!(p["reply_parameters"]["message_id"], 123);
         assert_eq!(p["message_thread_id"], 12);
-        assert!(s(&p["text"]).contains("سارا"));
+        assert!(
+            [
+                "بگو گلم",
+                "ها",
+                "نمه",
+                "بگوشم",
+                "اینجام",
+                "صدام نکن",
+                "منی چاغیر"
+            ]
+            .contains(&s(&p["text"]))
+        );
     }
     #[test]
     fn menu_edits_and_authorizes() {
@@ -2789,7 +2971,56 @@ mod tests {
             .map(|(_, v)| s(&v["text"]))
             .collect();
         assert!(lines[0].contains("15 دقیقه") && lines[0].contains("id=4"));
-        assert!(lines[1].contains("قفل شد") && lines[2].contains("از قبل"));
+        assert!(lines[1].contains("با موفقیت فعال شد") && lines[2].contains("از قبل"));
         assert!(!lines[3].contains("None") && !lines[3].contains("false"));
+    }
+    #[test]
+    fn specific_vip_authority_is_local_and_revocable() {
+        let a = Mock::default();
+        let mut g = Group::default();
+        a.run(&mut g, OWNER, "تنظیم ویژه", 6);
+        a.run(&mut g, 2, "فعال کردن مدیریت ویژه", OWNER);
+        a.run(&mut g, 1, "فعال کردن مدیریت ویژه", 3);
+        assert!(g.vip_delegate_grantor.is_none() && g.vip.is_empty());
+        a.run(&mut g, 1, "فعال کردن مدیریت ویژه", OWNER);
+        assert_eq!(g.vip_delegate_grantor, Some(1));
+        a.run(&mut g, OWNER, "تنظیم ویژه", 6);
+        a.run(&mut g, 3, "تنظیم ویژه", 7);
+        a.run(&mut g, OWNER, "تنظیم مدیر", 7);
+        a.run(&mut g, OWNER, "بن", 8);
+        assert!(
+            g.vip.contains(&6)
+                && !g.vip.contains(&7)
+                && g.mods.is_empty()
+                && !a.has("banChatMember")
+        );
+        let mut other = Group::default();
+        a.run(&mut other, OWNER, "تنظیم ویژه", 6);
+        assert!(other.vip.is_empty());
+        a.run(&mut g, OWNER, "حذف ویژه", 6);
+        assert!(g.vip.is_empty());
+        a.run(&mut g, 1, "لغو مدیریت ویژه", 0);
+        a.run(&mut g, OWNER, "تنظیم ویژه", 6);
+        assert!(g.vip.is_empty());
+        g.vip_delegate_grantor = Some(2);
+        a.run(&mut g, OWNER, "تنظیم ویژه", 6);
+        assert!(g.vip.is_empty() && g.vip_delegate_grantor.is_none());
+    }
+    #[test]
+    fn sample_responses() {
+        assert_eq!(duration_text(30392), "21 روز و 2 ساعت و 32 دقیقه");
+        assert_eq!(
+            tehran_date(1797206880),
+            "✅ ساعت: ( ۰۳:۳۸ )\n✅ تاریخ: ( دوشنبه ۲۳ آذر ۱۴۰۵ )"
+        );
+        let a = Mock::default();
+        let mut g = Group::default();
+        handle(&a,99,"dg",&mut g,&mut Flood::default(),&json!({"message":{"chat":{"id":-1},"text":"تنظیم ویژه","from":{"id":1},"reply_to_message":{"from":{"id":4,"first_name":"A&B"}}}})).unwrap();
+        assert_eq!(
+            a.0.borrow().last().unwrap().1["text"],
+            "› کاربر ( <a href=\"tg://user?id=4\">A&amp;B</a> )\n\n›› به لیست کاربران ویژه اضافه شد."
+        );
+        a.run(&mut g, 1, "تنظیم ویژه", 1);
+        assert!(!g.vip.contains(&1));
     }
 }
