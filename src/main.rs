@@ -761,7 +761,7 @@ fn menu(api: &impl Api, m: &V, g: &Group, page: &str, edit: bool) -> Res<()> {
             let (section, k) = page.split_once(':').ok_or("گزینه نامعتبر")?;
             rows.push(vec![button("برگشت", &format!("ui:{section}"))]);
             match k{
-                "mod"=>"👮 مدیریت\nروی پیام عضو ریپلای کن و یکی از این‌ها رو بفرست\nسکوت ۱۵ • لغو سکوت • اخطار • کسر اخطار • بن • رفع مسدودیت\n\nبرای دیدن مدیرها بنویس «لیست ادمین‌ها».",
+                "mod"=>"👮 مدیریت\nفقط سازنده • تنظیم ادمین، حذف ادمین\nلیست ادمین‌های ربات\nروی پیام عضو ریپلای کن و یکی از این‌ها رو بفرست\nسکوت ۱۵ • لغو سکوت • اخطار • کسر اخطار • بن • رفع مسدودیت\n\nبرای دیدن مدیرها بنویس «لیست ادمین‌ها».",
                 "lock"=>"🔐 قفل‌ها\n«قفل لینک» برای بستن، «بازکردن لینک» برای باز کردن.\nبا «لیست قفل‌ها» همه گزینه‌ها رو ببین.",
                 "welcome"=>"🌷 خوشامد\nمثال\nتنظیم خوشامد سلام FIRST_NAME به GAP_NAME خوش اومدی 🌹\nبرای پیام تصویری، روی عکس ریپلای کن و بنویس «تنظیم خوشامد».",
                 "report"=>"🚩 گزارش\nروی پیام ریپلای کن و بنویس «گزارش» یا «گزارش تبلیغات». ادمین‌های غیرناشناس در یک پیام تگ می‌شن.",
@@ -880,6 +880,15 @@ fn tehran_date(time: i64) -> String {
 }
 fn alias(input: &str) -> String {
     for (from, to) in [
+        ("تنظیم ادمین", "تنظیم مدیر"),
+        ("افزودن ادمین", "تنظیم مدیر"),
+        ("حذف ادمین", "حذف مدیر"),
+        ("عزل ادمین", "حذف مدیر"),
+        ("لیست ادمین های ربات", "لیست مدیران ربات"),
+        ("لیست ادمین ربات", "لیست مدیران ربات"),
+        ("میوت", "سکوت"),
+        ("حذف میوت", "حذف سکوت"),
+        ("لغو میوت", "حذف سکوت"),
         ("افزودن مدیر", "تنظیم مدیر"),
         ("عزل مدیر", "حذف مدیر"),
         ("غزل مدیر", "حذف مدیر"),
@@ -2149,7 +2158,7 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             if !creator && vip_delegate && target == u {
                 return denied();
             }
-            if op == "vip" {
+            if matches!(op, "vip" | "mod") {
                 let member = api.member(c, target)?;
                 if member["status"] == "creator" {
                     return member_result(api, m, target, "در حال حاضر <b>مالک</b> است!");
@@ -2160,13 +2169,14 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
             }
             match op {
                 "mod" => {
-                    if !present(&api.member(c, target)?) {
-                        return say("کاربر عضو نیست");
+                    if !g.mods.insert(target) {
+                        return member_result(api, m, target, "از قبل ادمین ربات است.");
                     }
-                    g.mods.insert(target);
                 }
                 "demod" => {
-                    g.mods.remove(&target);
+                    if !g.mods.remove(&target) {
+                        return member_result(api, m, target, "در لیست ادمین‌های ربات نیست.");
+                    }
                 }
                 "vip" => {
                     g.vip.insert(target);
@@ -2180,8 +2190,8 @@ fn handle(api: &impl Api, bot: i64, name: &str, g: &mut Group, f: &mut Flood, up
                 m,
                 target,
                 match op {
-                    "mod" => "به مدیرهای ربات اضافه شد ✅",
-                    "demod" => "از مدیرهای ربات حذف شد.",
+                    "mod" => "به لیست ادمین‌های ربات اضافه شد.",
+                    "demod" => "از لیست ادمین‌های ربات حذف شد.",
                     "vip" => "به لیست کاربران ویژه اضافه شد.",
                     _ => "از فهرست ویژه حذف شد.",
                 },
@@ -3022,5 +3032,58 @@ mod tests {
         );
         a.run(&mut g, 1, "تنظیم ویژه", 1);
         assert!(!g.vip.contains(&1));
+    }
+    #[test]
+    fn locked_group_vip_and_local_admin() {
+        let mut g = Group::default();
+        let setup = Mock::default();
+        setup.run(&mut g, 1, "تنظیم ویژه", 3);
+        setup.run(&mut g, 1, "قفل گروه", 0);
+        assert!(g.locks.contains("گروه"));
+        let plain = Mock::default();
+        plain.run(&mut g, 5, "سلام", 0);
+        assert!(plain.has("deleteMessage"));
+        let vip = Mock::default();
+        for text in ["سلام", "بن", "میوت ۱۵", "سکوت", "تنظیم ادمین"] {
+            vip.run(&mut g, 3, text, 4)
+        }
+        assert!(
+            !vip.has("deleteMessage")
+                && !vip.has("banChatMember")
+                && !vip.has("restrictChatMember")
+                && g.mods.is_empty()
+        );
+        setup.run(&mut g, 1, "تنظیم ادمین", 3);
+        assert!(g.mods.contains(&3));
+        let mut saved: Group = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        let admin = Mock::default();
+        admin.run(&mut saved, 3, "میوت ۱۵", 4);
+        admin.run(&mut saved, 3, "بن", 5);
+        assert!(admin.has("restrictChatMember") && admin.has("banChatMember"));
+        assert!(!admin.has("promoteChatMember") && !admin.has("deleteMessage"));
+        setup.run(&mut saved, 1, "حذف ادمین", 3);
+        assert!(saved.vip.contains(&3) && !saved.mods.contains(&3));
+        let removed = Mock::default();
+        removed.run(&mut saved, 3, "سلام", 0);
+        removed.run(&mut saved, 3, "بن", 6);
+        removed.run(&mut saved, 3, "سکوت", 6);
+        assert!(
+            !removed.has("deleteMessage")
+                && !removed.has("banChatMember")
+                && !removed.has("restrictChatMember")
+        );
+    }
+    #[test]
+    fn only_creator_manages_internal_admins() {
+        let mut g = Group::default();
+        let api = Mock::default();
+        api.run(&mut g, 2, "تنظیم ادمین ۷", 0);
+        assert!(g.mods.is_empty());
+        api.run(&mut g, 1, "تنظیم ادمین ۷", 0);
+        api.run(&mut g, 7, "تنظیم ادمین", 8);
+        api.run(&mut g, 2, "حذف ادمین", 7);
+        assert!(g.mods.contains(&7) && !g.mods.contains(&8));
+        api.run(&mut g, 1, "حذف ادمین ۷", 0);
+        assert!(g.mods.is_empty());
     }
 }
